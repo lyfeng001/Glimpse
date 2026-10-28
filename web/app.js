@@ -254,19 +254,25 @@ const WIDGETS = [
       const week = (u) => { const ws = (u && u.windows) || []; return ws.reduce((a, w) => (!a || (w.window_sec || 0) > (a.window_sec || 0) ? w : a), null); };
       const short = (u) => { const ws = (u && u.windows) || []; return ws.reduce((a, w) => (!a || (w.window_sec || 0) < (a.window_sec || 0) ? w : a), null); };
       const pctTxt = (w) => (w && w.percent != null ? Math.round(w.percent) + '%' : '—');
+      // usage.error: the key is invalid / disabled; usage.transient: the lookup failed (no network), no numbers yet;
+      // usage.stale: the last numbers, the lookup failing for now
+      const bad = (u) => u.error && !u.transient;
+      const staleTxt = (u) => T('更新于 %a', { a: ago(u.ts) });
       if (ctx.scope === 'session') {
         const k = ctx.s && ctx.s.key && keys.find((x) => x.name === ctx.s.key); if (!k) return null;
-        if (k.usage.error) return '<div class="w-col"><div class="w-sub">Key ' + esc(k.name) + ('</div><div class="w-big" style="font-size:15px;color:var(--c-err)">' + T('不可用') + '</div><div class="w-sub">') + esc(k.usage.error) + '</div></div>';
+        if (k.usage.error) return '<div class="w-col"><div class="w-sub">Key ' + esc(k.name) + '</div><div class="w-big" style="font-size:15px' + (bad(k.usage) ? ';color:var(--c-err)">' + T('不可用') : '">' + T('暂时查不到')) + '</div><div class="w-sub">' + esc(k.usage.error) + '</div></div>';
         const w = week(k.usage), s5 = short(k.usage);
-        return '<div class="w-col"><div class="w-sub">Key ' + esc(k.name) + (k.exhausted ? T(' · 已用完') : '') + '</div><div class="w-big">' + pctTxt(w) +
+        return '<div class="w-col"><div class="w-sub">Key ' + esc(k.name) + (k.exhausted ? T(' · 已用完') : '') + (k.usage.stale ? ' · ' + esc(staleTxt(k.usage)) : '') + '</div><div class="w-big">' + pctTxt(w) +
           ('<small>' + T('7 天') + '</small></div><div class="w-sub">' + T('5 小时 ')) + pctTxt(s5) + (k.usage.today_cost != null ? T(' · 今日 $') + k.usage.today_cost : '') + '</div></div>';
       }
       // every key, highest 7-day percentage first (unusable ones last); four rows tall, the rest scrolls
-      const pct = (k) => (k.usage.error ? -1 : (week(k.usage) || {}).percent || 0);
+      const pct = (k) => (bad(k.usage) ? -2 : k.usage.error ? -1 : (week(k.usage) || {}).percent || 0);
       const rows = keys.slice().sort((a, b) => pct(b) - pct(a)).map((k) => {
-        if (k.usage.error) return '<div class="w-row"><span class="grow">' + esc(k.name) + ('</span><span style="color:var(--c-err)">' + T('不可用') + '</span></div>');
+        if (bad(k.usage)) return '<div class="w-row"><span class="grow">' + esc(k.name) + ('</span><span style="color:var(--c-err)">' + T('不可用') + '</span></div>');
+        if (k.usage.error) return '<div class="w-row"><span class="grow">' + esc(k.name) + ('</span><span class="sub">' + T('暂时查不到') + '</span></div>');
         const w = week(k.usage);
-        return '<div class="w-row"><span class="grow">' + esc(k.name) + '</span>' + meter(w ? w.percent : 0) + '<b style="min-width:34px;text-align:right">' + pctTxt(w) + '</b></div>';
+        return '<div class="w-row"' + (k.usage.stale ? ' title="' + esc(staleTxt(k.usage) + ' · ' + (k.usage.stale_error || '')) + '"' : '') + '><span class="grow">' + esc(k.name) + (k.usage.stale ? ' <span class="sub">' + T('未更新') + '</span>' : '') + '</span>' +
+          meter(w ? w.percent : 0) + '<b style="min-width:34px;text-align:right">' + pctTxt(w) + '</b></div>';
       }).join('');
       const b = S.balance || {};
       const mode = { off: '', on_exhausted: T(' · 自动换'), least_used: T(' · 按用量分配') }[b.mode] || '';
@@ -2863,9 +2869,10 @@ $('#new-form').addEventListener('submit', (e) => {
 function winName(sec) { return !sec ? '' : sec % 86400 === 0 ? (sec / 86400) + T(' 天') : sec % 3600 === 0 ? (sec / 3600) + T(' 小时') : Math.round(sec / 60) + T(' 分钟'); }
 function keyUsageText(k) {
   const u = k && k.usage; if (!u) return '';
-  if (u.error) return u.error;
+  if (u.error) return u.transient ? T('暂时查不到：') + u.error : u.error;
   const w = (u.windows || []).map((x) => winName(x.window_sec) + T(' 已用 ') + Math.round(x.percent) + '%');
   if (u.today_tokens != null) w.push(T('今日 ') + fmtNum(u.today_tokens) + ' tokens' + (u.today_cost ? ' · $' + u.today_cost : ''));
+  if (u.stale) w.push(T('更新于 %a', { a: ago(u.ts) }));      // the lookup fails for now (no network): the last numbers
   return w.join(' · ');
 }
 function keyUsageBars(u) {

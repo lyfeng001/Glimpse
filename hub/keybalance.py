@@ -31,6 +31,20 @@ def is_key_fatal(text):
     return bool(KEY_FATAL_RE.search(t)) and not NOT_KEY_RE.search(t)
 
 
+def merge_usage(prev, new):
+    """A key's usage after a lookup. A lookup that failed for a reason that is not the key's ("transient": no
+    network, a timeout) keeps the last numbers, marked stale (with its own ts, so rates and exhaustion see no new
+    data), or the last answer that the key is invalid. Without either, the transient error itself."""
+    if not isinstance(new, dict) or not new.get("transient"):
+        return new
+    if isinstance(prev, dict) and prev.get("error") and not prev.get("transient"):
+        return prev
+    if isinstance(prev, dict) and not prev.get("error") and prev.get("windows") is not None:
+        out = {k: v for k, v in prev.items() if k not in ("stale", "stale_error")}
+        return dict(out, stale=True, stale_error=new.get("error"))
+    return new
+
+
 def usage_percent(u):
     """Highest window use in percent (None = unknown). A key at 100 % of any window is spent."""
     if not isinstance(u, dict) or u.get("error"):
@@ -123,7 +137,7 @@ def usable(n, usage, exhausted, avoid, any_window=False):
     if n in avoid or n in exhausted:
         return False
     u = usage.get(n)
-    if isinstance(u, dict) and u.get("error"):
+    if isinstance(u, dict) and u.get("error") and not u.get("transient"):
         return False                    # the usage API says the key is invalid / disabled
     if any_window:
         pct = usage_percent(u)

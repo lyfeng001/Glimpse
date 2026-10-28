@@ -1246,6 +1246,70 @@ def test_keybalance_fatal_and_exhausted():
     assert KB.live_exhausted({"k2": 5}, {}, now=5 + KB.EXHAUSTED_TTL + 1) == {}
 
 
+def test_key_usage_lookup_failing_keeps_the_last_numbers():
+    """The network down for a minute: every lookup fails. That says nothing about the keys: the last numbers stay
+    (stale), a key the API said is invalid stays invalid, and a key with no numbers yet is still picked."""
+    import keybalance as KB
+    good = _wk(600, 60, 3, 1000.0)
+    down = {"ts": 2000.0, "error": "查询失败：Cannot connect to host", "transient": True}
+    u = KB.merge_usage(good, down)
+    assert u["stale"] and u["windows"] == good["windows"] and u["ts"] == 1000.0 and "error" not in u
+    assert KB.merge_usage(u, _wk(600, 70, 3, 2300.0)) == _wk(600, 70, 3, 2300.0)     # back: fresh, not stale
+    invalid = {"ts": 900.0, "error": "Key 无效或已停用"}
+    assert KB.merge_usage(invalid, down) == invalid
+    assert KB.merge_usage(None, down) == down
+    assert KB.merge_usage(good, invalid) == invalid                                   # the API's answer wins
+    usage = {"k1": u, "k2": down, "k3": invalid}
+    assert KB.usable("k1", usage, {}, ()) and KB.usable("k2", usage, {}, ())
+    assert not KB.usable("k3", usage, {}, ())
+    assert KB.pick_key(["k3", "k2", "k1"], usage) == "k1"
+
+
+def test_fetch_key_usage_says_which_failures_are_the_keys(hub_mod):
+    """funcloud's "no response" for a disabled key is the key's; a 5xx, a non-JSON page or no connection is not."""
+    C, server = hub_mod
+    from aiohttp import web as W
+
+    async def limit(request):
+        k = request.headers.get("Authorization", "")[7:]
+        if k == "down":
+            return W.Response(status=502, text="<html>bad gateway</html>")
+        if k == "off":
+            return W.json_response({"code": -1, "code_msg": "no response"})
+        return W.json_response({"code": 200, "resp_data": {"windows": [
+            {"limit": 600, "used": 60, "percent": 10, "window_sec": 604800, "next_reset_at": 0}]}})
+
+    async def summary(request):
+        return W.json_response({"code": 200, "resp_data": {"today_tokens": 5, "today_cost": 1.5}})
+
+    async def run():
+        app = W.Application()
+        app.router.add_post("/u/limit", limit)
+        app.router.add_post("/u/summary", summary)
+        runner = W.AppRunner(app)
+        await runner.setup()
+        site = W.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        cfg = C.load()
+        cfg["keys"]["usage_url"] = "http://127.0.0.1:%d/u" % port
+        h = server.Hub(cfg)
+        h.http = server.aiohttp.ClientSession()
+        try:
+            ok = await h.fetch_key_usage("good")
+            assert ok["windows"][0]["percent"] == 10 and ok["today_cost"] == 1.5 and "error" not in ok
+            off = await h.fetch_key_usage("off")
+            assert off["error"] == "Key 无效或已停用" and not off.get("transient")
+            assert (await h.fetch_key_usage("down"))["transient"]
+            await runner.cleanup()                                  # nothing listens any more: no connection
+            gone = await h.fetch_key_usage("good")
+            assert gone["transient"] and gone["error"].startswith("查询失败")
+        finally:
+            await h.http.close()
+            await runner.cleanup()
+    asyncio.run(run())
+
+
 class _M:
     """Machine stub: records calls, answers restart like an agent that can swap live."""
     id, name = "M1", "mac"

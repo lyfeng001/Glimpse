@@ -155,7 +155,9 @@ def tr(zh, *args):
     """The text in hub.language; args fill %s / %d like zh % args (the en text has the same ones)."""
     s = EN.get(zh, zh) if HUB_LANG[0] == "en" else zh
     return s % args if args else s
-CODE_CHECK_EVERY = 10        # s; how often the agent source on disk is checked against what the machines run
+CODE_CHECK_EVERY = 10       # s; how often the agent source on disk is checked against what the machines run
+KEY_USAGE_EVERY = 300        # s between key usage lookups (keys.usage_url)
+KEY_USAGE_RETRY = 60         # s; sooner after a lookup that failed for a reason that is not the key's (no network)
 FS_ACTIONS = ("list", "read", "git", "diff", "write", "create", "mkdir")
 FS_TEXT_LIMIT = 2 * 1024 * 1024   # characters in a saved / new file (the agent checks the encoded size too)
 CERT_RETRY = 600             # s between certificate attempts while serving without one
@@ -743,7 +745,8 @@ class Hub:
 
     async def fetch_key_usage(self, value):
         """One key's quota + today's usage from keys.usage_url (a key-usage API like funcloud's:
-        POST <url>/limit and <url>/summary with the key as Bearer). Returns a small dict or {"error"}."""
+        POST <url>/limit and <url>/summary with the key as Bearer). Returns a small dict or {"error"}; an error
+        that says nothing about the key (no network, a timeout, the API itself down) has "transient": True."""
         base = str(self.cfg["keys"].get("usage_url") or "").rstrip("/")
         hdr = {"Authorization": "Bearer " + value, "Content-Type": "application/json"}
         out = {"ts": time.time()}
@@ -751,9 +754,12 @@ class Hub:
             try:
                 async with self.http.post(base + "/" + ep, json={"data": {}}, headers=hdr,
                                           timeout=aiohttp.ClientTimeout(total=20)) as r:
+                    status = r.status
                     j = await r.json(content_type=None)
-                if not isinstance(j, dict) or j.get("code") != 200:
-                    msg = (j.get("code_reason") or j.get("code_msg")) if isinstance(j, dict) else None
+                if status >= 500 or not isinstance(j, dict):
+                    return {"ts": time.time(), "error": tr("查询失败：%s", "HTTP %d" % status)[:80], "transient": True}
+                if j.get("code") != 200:
+                    msg = j.get("code_reason") or j.get("code_msg")
                     msg = tr("Key 无效或已停用") if str(msg).strip().lower() == "no response" else msg
                     return {"ts": time.time(), "error": str(msg or tr("查询失败"))[:80]}
                 d = j.get("resp_data") or {}
@@ -769,7 +775,7 @@ class Hub:
                     out["today_requests"] = int(d.get("today_req_cnt") or 0)
                     out["total_cost"] = round(float(d.get("total_cost") or 0), 2)
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError) as e:
-                return {"ts": time.time(), "error": tr("查询失败：%s", str(e) or type(e).__name__)[:80]}
+                return {"ts": time.time(), "error": tr("查询失败：%s", str(e) or type(e).__name__)[:80], "transient": True}
         return out
 
     async def code_watch_loop(self):
@@ -824,16 +830,21 @@ class Hub:
             return None
 
     async def key_usage_loop(self):
-        """Refresh every key's usage every 5 minutes (or right away when a phone asks)."""
+        """Refresh every key's usage every 5 minutes (or right away when a phone asks). A lookup that failed for a
+        reason that is not the key's (the network was down) keeps the last numbers and is tried again in a minute."""
         while True:
+            again = KEY_USAGE_EVERY
             for p in list(self.cfg["keys"].get("profiles") or []):
                 if p.get("name") and p.get("value"):
-                    self.key_usage[p["name"]] = await self.fetch_key_usage(p["value"])
-                    self.key_rates.observe(p["name"], self.key_usage[p["name"]])
+                    u = KB.merge_usage(self.key_usage.get(p["name"]), await self.fetch_key_usage(p["value"]))
+                    self.key_usage[p["name"]] = u
+                    self.key_rates.observe(p["name"], u)
+                    if u.get("stale") or u.get("transient"):
+                        again = KEY_USAGE_RETRY
                     self.state_dirty.set()
             self.key_usage_wake.clear()
             try:
-                await asyncio.wait_for(self.key_usage_wake.wait(), 300)
+                await asyncio.wait_for(self.key_usage_wake.wait(), again)
             except asyncio.TimeoutError:
                 pass
 

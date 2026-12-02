@@ -125,11 +125,12 @@ def _map_stop_reason(finish_reason: str | None) -> str:
 class GeminiProxy:
     """One proxy instance per Gemini key.  Manages its own aiohttp server and session."""
 
-    def __init__(self, key_name: str, api_key: str, sdir: str, out_proxy: str | None = None):
+    def __init__(self, key_name: str, api_key: str, sdir: str, out_proxy: str | None = None, auth: str = "apikey"):
         self.key_name = key_name
         self.api_key = api_key
         self.sdir = sdir
         self.out_proxy = out_proxy
+        self.auth = auth   # "apikey" | "oauth"
         self._runner: web.AppRunner | None = None
         self._session: aiohttp.ClientSession | None = None
         self.port: int = 0

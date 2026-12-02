@@ -4031,14 +4031,21 @@ function renderTodos(autoNew) {
     const sessBtn = t.session
       ? '<button type="button" class="td-sess" data-open-sess="' + esc(t.session) + '">' + ic('link', 'xs') + esc(sessName(t.session)) + '</button>'
       : '';
+    const sessOptions = () => {
+      const all = S.machines.flatMap((mc) => (mc.sessions || []).filter((s) => s.kind !== 'shell').map((s) => ({ sid: s.sid, label: (s.name || s.sid).replace(/^claude · |^codex · /, '') })));
+      return all.map((x) => '<option value="' + esc(x.sid) + '"' + (x.sid === t.session ? ' selected' : '') + '>' + esc(x.label) + '</option>').join('');
+    };
+    const sessLinkWidget = t.session
+      ? '<button type="button" class="td-sess" data-unlink="' + esc(t.id) + '">' + ic('link', 'xs') + esc(sessName(t.session)) + ' ×</button>'
+      : (curSid
+        ? '<button type="button" class="td-sess" data-link-sess="' + esc(t.id) + '">' + ic('plus', 'xs') + T('关联当前会话') + '</button>'
+        : '<select class="td-sess-sel" data-link-sel="' + esc(t.id) + '"><option value="">' + T('不关联') + '</option>' + sessOptions() + '</select>');
     const editPanel = editing ? (
       '<div class="td-edit">' +
         '<input class="td-edit-title" value="' + esc(t.title) + '" data-edit-id="' + esc(t.id) + '" maxlength="300">' +
         '<div class="td-edit-row">' +
           '<span class="td-edit-lbl">' + T('关联会话') + '</span>' +
-          (t.session
-            ? '<button type="button" class="td-sess" data-unlink="' + esc(t.id) + '">' + ic('link', 'xs') + esc(sessName(t.session)) + ' ×</button>'
-            : (curSid ? '<button type="button" class="td-sess" data-link-sess="' + esc(t.id) + '">' + ic('plus', 'xs') + T('关联当前会话') + '</button>' : '<span class="td-edit-lbl">' + T('无') + '</span>')) +
+          sessLinkWidget +
         '</div>' +
         '<div class="td-edit-acts">' +
           '<button type="button" class="btn sm primary" data-save-id="' + esc(t.id) + '">' + T('保存') + '</button>' +
@@ -4086,16 +4093,17 @@ function renderTodos(autoNew) {
   // tab switch
   for (const b of $$('[data-todo-tab]', host)) b.onclick = () => { TODOS.tab = b.dataset.todoTab; TODOS.editId = null; renderTodos(); };
 
-  // add on Enter
+  // add on Enter — use addEventListener to avoid iOS IME onkeydown issues
   const inp = $('#todo-new-input');
   if (inp) {
     if (autoNew) setTimeout(() => inp.focus(), 50);
-    inp.onkeydown = (e) => {
-      if (e.key !== 'Enter') return;
+    inp.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.isComposing) return;
+      e.preventDefault();
       const title = inp.value.trim(); if (!title) return;
       send({ op: 'todos_add', title, session: curSid || null });
       inp.value = '';
-    };
+    });
   }
 
   // toggle done
@@ -4133,6 +4141,15 @@ function renderTodos(autoNew) {
       TODOS.editId = null;
       renderTodos();
     }
+  };
+
+  // link via select (no current session — pick from list)
+  for (const sel of $$('[data-link-sel]', host)) sel.onchange = () => {
+    const tid = sel.dataset.linkSel;
+    const sid = sel.value || null;
+    send({ op: 'todos_update', id: tid, session: sid });
+    TODOS.editId = null;
+    renderTodos();
   };
 
   // unlink session

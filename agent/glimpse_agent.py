@@ -785,8 +785,12 @@ def prepare_claude_argv(argv, sid, sdir, env_extra=None, approval_wait=600, allo
         perms["allow"] = list(perms.get("allow") or []) + [a for a in allow if a not in (perms.get("allow") or [])]
         merged["permissions"] = perms
     if env_extra:
+        base_env = dict(merged.get("env") or {})
+        if "ANTHROPIC_API_KEY" in env_extra:
+            # prevent "both ANTHROPIC_AUTH_TOKEN and ANTHROPIC_API_KEY set" warning
+            base_env.pop("ANTHROPIC_AUTH_TOKEN", None)
         # settings env wins over the process env in claude, so a key swap must go here too
-        merged["env"] = dict(merged.get("env") or {}, **env_extra)
+        merged["env"] = dict(base_env, **env_extra)
     if key_file:
         # hot key: claude asks apiKeyHelper (every CLAUDE_HELPER_TTL_MS) instead of using a fixed token, so the
         # key can be swapped by rewriting key_file. A token in env would take precedence: drop it.
@@ -1533,6 +1537,10 @@ class Session:
         env.update({"TERM": "xterm-256color", "COLORTERM": "truecolor", "GLIMPSE_SID": self.sid,
                     "GLIMPSE_SOCK": self.d.sock_name, "TERM_PROGRAM": "glimpse",
                     "GLIMPSE_APPROVAL_WAIT": str(int(self.d.approval_wait))})
+        if "ANTHROPIC_API_KEY" in self.env:
+            # this session authenticates by API key (Gemini proxy): a token inherited from the daemon's
+            # environment would make claude warn about both ANTHROPIC_AUTH_TOKEN and ANTHROPIC_API_KEY
+            env.pop("ANTHROPIC_AUTH_TOKEN", None)
         if "LANG" not in env:
             env["LANG"] = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
         argv = self.launch_argv(resume)

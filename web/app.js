@@ -4029,53 +4029,59 @@ function renderTodos(autoNew) {
     const dur = todoDur(t.duration);
     const editing = TODOS.editId === t.id;
     const sessBtn = t.session
-      ? '<button type="button" class="td-sess" data-open-sess="' + esc(t.session) + '">' + esc(sessName(t.session)) + '</button>'
+      ? '<button type="button" class="td-sess" data-open-sess="' + esc(t.session) + '">' + ic('link', 'xs') + esc(sessName(t.session)) + '</button>'
       : '';
     const editPanel = editing ? (
       '<div class="td-edit">' +
         '<input class="td-edit-title" value="' + esc(t.title) + '" data-edit-id="' + esc(t.id) + '" maxlength="300">' +
-        '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
-          '<span style="font-size:13px;color:var(--text-2)">' + T('关联会话') + ':</span>' +
+        '<div class="td-edit-row">' +
+          '<span class="td-edit-lbl">' + T('关联会话') + '</span>' +
           (t.session
-            ? '<button type="button" class="td-sess-link" data-unlink="' + esc(t.id) + '">' + esc(sessName(t.session)) + ' ×</button>'
-            : (curSid ? '<button type="button" class="td-sess-link" data-link-sess="' + esc(t.id) + '">' + T('+ 关联当前会话') + '</button>' : '<span class="sub">' + T('无') + '</span>')) +
+            ? '<button type="button" class="td-sess" data-unlink="' + esc(t.id) + '">' + ic('link', 'xs') + esc(sessName(t.session)) + ' ×</button>'
+            : (curSid ? '<button type="button" class="td-sess" data-link-sess="' + esc(t.id) + '">' + ic('plus', 'xs') + T('关联当前会话') + '</button>' : '<span class="td-edit-lbl">' + T('无') + '</span>')) +
         '</div>' +
-        '<div style="display:flex;gap:8px">' +
-          '<button type="button" class="btn sm" data-save-id="' + esc(t.id) + '">' + T('保存') + '</button>' +
-          '<button type="button" class="btn sm ghost" data-todo-hide="' + esc(t.id) + '">' + (t.hidden ? T('显示') : T('隐藏')) + '</button>' +
-          '<button type="button" class="btn sm danger" data-todo-del="' + esc(t.id) + '" style="margin-left:auto">' + T('删除') + '</button>' +
+        '<div class="td-edit-acts">' +
+          '<button type="button" class="btn sm primary" data-save-id="' + esc(t.id) + '">' + T('保存') + '</button>' +
+          '<button type="button" class="btn sm ghost" data-todo-hide="' + esc(t.id) + '">' + (t.hidden ? T('显示') : T('归档')) + '</button>' +
+          '<button type="button" class="btn sm danger" data-todo-del="' + esc(t.id) + '">' + ic('trash') + '</button>' +
         '</div>' +
       '</div>'
     ) : '';
-    return '<div class="td-row-wrap">' +
+    return '<div class="td-row-wrap' + (editing ? ' editing' : '') + '">' +
       '<div class="td-row">' +
-        '<button type="button" class="td-check' + (t.done ? ' done' : '') + '" data-todo-toggle="' + esc(t.id) + '">' +
+        '<button type="button" class="td-check' + (t.done ? ' done' : '') + '" data-todo-toggle="' + esc(t.id) + '" aria-label="' + T('完成') + '">' +
           (t.done ? ic('check') : '') +
         '</button>' +
         '<div class="td-body" data-todo-edit="' + esc(t.id) + '">' +
           '<div class="td-title' + (t.done ? ' done' : '') + '">' + esc(t.title) + '</div>' +
-          ((dur || t.session) ? '<div class="td-meta">' + (dur ? '<span class="td-dur">' + esc(dur) + '</span>' : '') + sessBtn + '</div>' : '') +
+          ((dur || t.session) ? '<div class="td-meta">' + (dur ? '<span class="td-dur">' + ic('history', 'xs') + esc(dur) + '</span>' : '') + sessBtn + '</div>' : '') +
         '</div>' +
-        '<button type="button" class="td-more" data-todo-edit="' + esc(t.id) + '" aria-label="' + T('编辑') + '">···</button>' +
+        '<button type="button" class="td-more" data-todo-edit="' + esc(t.id) + '" aria-label="' + T('编辑') + '">' + ic('more') + '</button>' +
       '</div>' +
       editPanel +
     '</div>';
   };
 
-  const rows = list.length ? list.map(rowHtml).join('') : '<div class="empty" style="padding:24px">' + (tab === 'open' ? T('暂无待办') : T('还没有已完成的待办')) + '</div>';
+  const rows = list.length ? list.map(rowHtml).join('') : '<div class="td-empty">' + (tab === 'open' ? T('暂无待办') : T('还没有已完成的待办')) + '</div>';
 
+  const openCount = all.filter((t) => !t.done && !t.hidden).length;
+  const doneCount = all.filter((t) => t.done).length;
   const tabs = '<div class="td-tabs">' +
-    '<button type="button" class="td-tab' + (tab === 'open' ? ' on' : '') + '" data-todo-tab="open">' + T('待办') + ' ' + all.filter((t) => !t.done && !t.hidden).length + '</button>' +
-    '<button type="button" class="td-tab' + (tab === 'done' ? ' on' : '') + '" data-todo-tab="done">' + T('已完成') + ' ' + all.filter((t) => t.done).length + '</button>' +
+    '<button type="button" class="td-tab' + (tab === 'open' ? ' on' : '') + '" data-todo-tab="open">' + T('待办') +
+      (openCount ? ' <span class="td-count">' + openCount + '</span>' : '') + '</button>' +
+    '<button type="button" class="td-tab' + (tab === 'done' ? ' on' : '') + '" data-todo-tab="done">' + T('已完成') +
+      (doneCount ? ' <span class="td-count">' + doneCount + '</span>' : '') + '</button>' +
   '</div>';
 
+  // Add bar at bottom (Todoist style)
   const addBar = tab === 'open' ? (
     '<div class="td-add">' +
-      '<input id="todo-new-input" placeholder="' + T('+ 新建待办…') + '" maxlength="300" enterkeyhint="done">' +
+      '<span class="td-add-ic">' + ic('plus') + '</span>' +
+      '<input id="todo-new-input" placeholder="' + T('添加任务…') + '" maxlength="300" enterkeyhint="done">' +
     '</div>'
   ) : '';
 
-  setHTML(host, tabs + addBar + '<div class="td-list">' + rows + '</div>');
+  setHTML(host, tabs + '<div class="td-list">' + rows + '</div>' + addBar);
 
   // tab switch
   for (const b of $$('[data-todo-tab]', host)) b.onclick = () => { TODOS.tab = b.dataset.todoTab; TODOS.editId = null; renderTodos(); };
@@ -4101,7 +4107,7 @@ function renderTodos(autoNew) {
     renderTodos();
   };
 
-  // session jump (tag inside edit)
+  // session jump
   for (const b of $$('[data-open-sess]', host)) b.onclick = (e) => {
     e.stopPropagation();
     const sid = b.dataset.openSess;

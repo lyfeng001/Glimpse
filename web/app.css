@@ -211,6 +211,10 @@ code, pre, kbd { font-family: var(--mono); }
 .w-row-tap.stack { flex-direction: column; align-items: stretch; gap: 1px; }
 .w-row-tap.stack .w-sub { padding-left: 28px; }
 .widget[data-w="keys"], .widget[data-w="memory"] { width: 236px; }
+/* todos widget */
+.todo-circle { display:inline-block; width:16px; height:16px; border-radius:50%; border:2px solid var(--c-border); flex-shrink:0; }
+.todo-done { background:none; border:none; padding:0; margin-right:6px; cursor:pointer; color:var(--c-ok); display:flex; align-items:center; }
+.todo-title { font-size:15px; }
 /* a list in a widget taller than the tile: four rows show, the rest scrolls (vertical swipes stay in it) */
 .w-scroll { max-height: 95px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; padding-right: 2px;
   -webkit-overflow-scrolling: touch; }

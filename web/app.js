@@ -253,15 +253,25 @@ const WIDGETS = [
       if (!keys.length) return null;                    // no usage_url configured: nothing to show
       const week = (u) => { const ws = (u && u.windows) || []; return ws.reduce((a, w) => (!a || (w.window_sec || 0) > (a.window_sec || 0) ? w : a), null); };
       const short = (u) => { const ws = (u && u.windows) || []; return ws.reduce((a, w) => (!a || (w.window_sec || 0) < (a.window_sec || 0) ? w : a), null); };
-      const pctTxt = (w) => (w && w.percent != null ? Math.round(w.percent) + '%' : '—');
+      const pctTxt = (w) => (!w ? '—' : w.percent != null ? Math.round(w.percent) + '%' : (w.used != null ? fmtNum(w.used) + T(' tokens') : '—'));
       // usage.error: the key is invalid / disabled; usage.transient: the lookup failed (no network), no numbers yet;
       // usage.stale: the last numbers, the lookup failing for now
       const bad = (u) => u.error && !u.transient;
       const staleTxt = (u) => T('更新于 %a', { a: ago(u.ts) });
+      const isGemini = (k) => k.kind === 'gemini';
       if (ctx.scope === 'session') {
         const k = ctx.s && ctx.s.key && keys.find((x) => x.name === ctx.s.key); if (!k) return null;
         if (k.usage.error) return '<div class="w-col"><div class="w-sub">Key ' + esc(k.name) + '</div><div class="w-big" style="font-size:15px' + (bad(k.usage) ? ';color:var(--c-err)">' + T('不可用') : '">' + T('暂时查不到')) + '</div><div class="w-sub">' + esc(k.usage.error) + '</div></div>';
         const w = week(k.usage), s5 = short(k.usage);
+        if (isGemini(k)) {
+          // Gemini: no limit ceiling, show raw token counts for the two windows
+          const wLabel = w ? (w.label || T('本周')) : T('本周');
+          const sLabel = s5 ? (s5.label || T('5 小时')) : T('5 小时');
+          return '<div class="w-col"><div class="w-sub">Gemini · ' + esc(k.name) + (k.usage.stale ? ' · ' + esc(staleTxt(k.usage)) : '') +
+            (k.usage.rate_limited ? ' · <span style="color:var(--c-warn)">' + T('速率限制') + '</span>' : '') + '</div>' +
+            '<div class="w-big">' + pctTxt(w) + '<small>' + esc(wLabel) + '</small></div>' +
+            '<div class="w-sub">' + esc(sLabel) + ' ' + pctTxt(s5) + (k.usage.today_requests ? T(' · 今日 ') + k.usage.today_requests + T(' 次') : '') + '</div></div>';
+        }
         return '<div class="w-col"><div class="w-sub">Key ' + esc(k.name) + (k.exhausted ? T(' · 已用完') : '') + (k.usage.stale ? ' · ' + esc(staleTxt(k.usage)) : '') + '</div><div class="w-big">' + pctTxt(w) +
           ('<small>' + T('7 天') + '</small></div><div class="w-sub">' + T('5 小时 ')) + pctTxt(s5) + (k.usage.today_cost != null ? T(' · 今日 $') + k.usage.today_cost : '') + '</div></div>';
       }
@@ -271,6 +281,11 @@ const WIDGETS = [
         if (bad(k.usage)) return '<div class="w-row"><span class="grow">' + esc(k.name) + ('</span><span style="color:var(--c-err)">' + T('不可用') + '</span></div>');
         if (k.usage.error) return '<div class="w-row"><span class="grow">' + esc(k.name) + ('</span><span class="sub">' + T('暂时查不到') + '</span></div>');
         const w = week(k.usage);
+        if (isGemini(k)) {
+          const rateLimited = k.usage.rate_limited || (w && w.rate_limited);
+          const display = rateLimited ? '<span style="color:var(--c-warn)">' + T('速率限制') + '</span>' : pctTxt(w);
+          return '<div class="w-row"><span class="grow">' + esc(k.name) + ' <span class="sub">Gemini</span></span>' + display + '</div>';
+        }
         return '<div class="w-row"' + (k.usage.stale ? ' title="' + esc(staleTxt(k.usage) + ' · ' + (k.usage.stale_error || '')) + '"' : '') + '><span class="grow">' + esc(k.name) + (k.usage.stale ? ' <span class="sub">' + T('未更新') + '</span>' : '') + '</span>' +
           meter(w ? w.percent : 0) + '<b style="min-width:34px;text-align:right">' + pctTxt(w) + '</b></div>';
       }).join('');
@@ -355,6 +370,34 @@ const WIDGETS = [
           (sp ? line(sp) : '') + '</span>' + (mc.online ? btn(mc) : '') + '</div>';
       }).join('');
       return wHead(this) + '<div class="w-rows" style="gap:9px">' + rows + '</div>';
+    },
+  },
+  {
+    // Todos: the shared task list (added / finished from any device). In a session: only its own todos.
+    id: 'todos', title: T('待办'), icon: 'check', scope: 'both',
+    render(ctx) {
+      const all = S.todos || [];
+      const mine = (t) => !t.hidden && !t.done;
+      const fmtDur = (s) => (s >= 86400 ? Math.floor(s / 86400) + T('天') : s >= 3600 ? Math.floor(s / 3600) + T('小时') : s >= 60 ? Math.floor(s / 60) + T('分') : s + T('秒'));
+      const row = (t) => '<button type="button" class="w-tap" data-act="todos" data-id="' + esc(t.id) + '" style="text-align:left">' +
+        '<span class="w-row"><span class="grow" style="text-decoration:' + (t.done ? 'line-through' : 'none') + '">' + esc(t.title) + '</span>' +
+        '<span class="sub">' + fmtDur(t.duration || 0) + '</span></span></button>';
+      if (ctx.scope === 'session') {
+        const s = ctx.s;
+        const list = all.filter((t) => t.session === s.sid && !t.hidden);
+        if (!list.length) return null;
+        return wHead(this) + list.slice(0, 5).map(row).join('') +
+          (list.length > 5 ? '<div class="w-sub">+' + (list.length - 5) + '</div>' : '');
+      }
+      const open = all.filter(mine);
+      const doneRecent = all.filter((t) => t.done && !t.hidden).slice(0, 3);
+      if (!open.length && !doneRecent.length) {
+        return wHead(this) + '<button type="button" class="w-tap" data-act="todos-new">' +
+          '<div class="w-sub" style="padding:6px 2px">' + T('没有待办，点按添加') + '</div></button>';
+      }
+      return wHead(this) + open.slice(0, 5).map(row).join('') +
+        (doneRecent.length ? '<div class="w-sub" style="margin-top:4px">' + T('已完成') + ' · ' + all.filter((t) => t.done).length + '</div>' + doneRecent.map(row).join('') : '') +
+        (open.length > 5 ? '<div class="w-sub">+' + (open.length - 5) + T(' 条') + '</div>' : '');
     },
   },
   {
@@ -704,6 +747,8 @@ function onMsg(m) {
       S.keys = m.keys || []; S.balance = m.balance || null; S.hub = m.hub || null; S.options = m.options || null; S.haveState = true;
       S.ext = Array.isArray(m.extensions) ? m.extensions : [];
       S.sched = Array.isArray(m.schedules) ? m.schedules : [];
+      S.todos = Array.isArray(m.todos) ? m.todos : [];
+      S.skills = Array.isArray(m.skills) ? m.skills : [];
       if (SCH.openWhen && (SCH.openWhen.until < Date.now() || session(SCH.openWhen.m, SCH.openWhen.sid))) {
         const w = SCH.openWhen; SCH.openWhen = null;
         if (session(w.m, w.sid)) setTimeout(() => openSession(w.m, w.sid), 0);
@@ -749,6 +794,19 @@ function onMsg(m) {
       break;
     }
     case 'restarted': if (RS.active && RS.m === m.m && RS.sid === m.sid) rsDone(m); break;
+    case 'skill': {
+      // hub responded to skill_get: cache content on the skill object so the detail view can show it
+      if (m.skill && m.skill.id) {
+        const idx = (S.skills || []).findIndex((x) => x.id === m.skill.id);
+        if (idx >= 0) S.skills[idx] = Object.assign({}, S.skills[idx], { _content: m.skill.content });
+        const pre = $('#sk-' + m.skill.id + ' pre'); if (pre) pre.textContent = m.skill.content || '';
+      }
+      break;
+    }
+    case 'todos_ok':
+      renderHomeWidgets(); if (S.view) renderViewWidgets();
+      if ($('#dlg-todos').open) renderTodos();
+      break;
     case 'key_balance_ok': toast(T('已保存'), '', null, 'done'); break;
     case 'project_workflow': onProjectWorkflow(m); break;
     case 'approved': if (isView(m)) { S.view.approving = null; S.view.cardSig = null; renderCard(); } break;
@@ -1282,6 +1340,11 @@ for (const host of [$('#home-widgets'), $('#v-widgets')]) {
           if (act.dataset.proj) memOpenProject(act.dataset.proj);    // a session's widget opens its own project
         }
       }
+      else if (act.dataset.act === 'todos') openTodos();
+      else if (act.dataset.act === 'todos-new') openTodos(null, true);
+      else if (act.dataset.act === 'todos-toggle') { send({ op: 'todos_toggle_done', id: act.dataset.id }); }
+      else if (act.dataset.act === 'todos-del') { send({ op: 'todos_remove', id: act.dataset.id }); }
+      else if (act.dataset.act === 'skill-inject') { send({ op: 'skill_inject', id: act.dataset.id, m: act.dataset.m, sid: act.dataset.sid }); toast(T('已注入技能')); }
       return;
     }
     const au = e.target.closest('[data-au]');
@@ -2686,8 +2749,10 @@ function fillNewDeps() {
   if (!wf) $('#new-wf').checked = false;
   $('#new-wf-pub-row').hidden = !wf || !$('#new-wf').checked;
   const def = mc && mc.presets && mc.presets[kind] && mc.presets[kind].key;
+  // a Gemini key speaks Anthropic protocol through the local proxy: codex sessions cannot use it
+  const usableKeys = S.keys.filter((k) => kind === 'claude' || k.kind !== 'gemini');
   $('#new-key').innerHTML = '<option value="">' + (kbState().mode === 'least_used' ? T('自动（用量最低的 Key）') : T('默认') + (def ? T('（') + esc(def) + T('）') : '')) + '</option>' +
-    S.keys.map((k) => '<option value="' + esc(k.name) + '">' + esc(k.name) + (keyUsageText(k) ? '  ·  ' + esc(keyUsageText(k)) : '') + '</option>').join('');
+    usableKeys.map((k) => '<option value="' + esc(k.name) + '">' + esc(k.name) + (k.kind === 'gemini' ? ' · Gemini' : '') + (keyUsageText(k) ? '  ·  ' + esc(keyUsageText(k)) : '') + '</option>').join('');
   const rec = mc ? recentDirs(mc.id) : [];
   const cwd = $('#new-cwd');
   if (!cwd.dataset.touched) cwd.value = rec[0] || (mc && mc.default_cwd) || '~';
@@ -3419,7 +3484,7 @@ async function renderSettings() {
   $('#opt-font').textContent = String(S.fontSize);
   $('#set-ver').textContent = APP_VERSION;
   $('#set-hubver').textContent = S.hub && S.hub.version ? S.hub.version : '—';
-  renderSettingsWidgets(); renderSettingsKeys(); renderSettingsMachines(); renderSettingsMemory(); renderKeyPage(); renderAccount();
+  renderSettingsWidgets(); renderSettingsKeys(); renderSettingsMachines(); renderSettingsMemory(); renderSettingsSkills(); renderKeyPage(); renderAccount();
   $('#btn-install-sub').textContent = standalone() ? T('已作为 App 运行 ✓') : isIOS() ? T('Safari：分享 → 添加到主屏幕') : INST.prompt ? T('可以直接安装') : T('查看安装方法');
   renderSettingsNav();
   $('#set-push').textContent = await pushState();
@@ -3437,6 +3502,8 @@ function renderSettingsNav() {
   $('#nav-machines-sub').textContent = S.machines.map((mc) => mc.id + (mc.online ? '' : T(' 离线'))).join(' · ');
   $('#nav-acct-sub').textContent = $('#acct-pw-sub').textContent === T('已设置') ? T('已设置密码') : T('登录设备与密码');
   $('#nav-keys2-sub').textContent = (S.keys || []).length + T(' 个 · 均衡：') + KB_NAMES[kbState().mode];
+  const sk = S.skills || [];
+  $('#nav-skills-sub').textContent = sk.length ? sk.length + T(' 个 · 全局 ') + sk.filter((x) => x.scope === 'global').length : '';
 }
 // ---- Key page: optional balancing (keys.balance) + which keys take part
 const KB_NAMES = { off: T('关闭'), on_exhausted: T('没余额时自动换'), least_used: T('按用量分配') };
@@ -3724,7 +3791,64 @@ function renderSettingsMemory() {
       '<svg class="ic chev" aria-hidden="true"><use href="#i-chev"/></svg></button>';
   }).join(''));
   for (const b of $$('[data-mem]', $('#set-mem'))) b.onclick = () => openMemory(b.dataset.mem);
-  for (const mc of list) if (mc.online && mc.memory.available && !MEM.data[mc.id + ':overview']) memAsk(mc.id, 'overview');
+}
+function renderSettingsSkills() {
+  const all = S.skills || [];
+  const v = S.view;
+  const curSid = v ? v.sid : null;
+  const curMid = v ? v.m : null;
+  const addRow = '<div class="g-h">' + T('新建技能') + '</div><div class="group"><div class="cell stack">' +
+    '<input id="sk-new-name" class="text-input" placeholder="' + T('名称') + '" maxlength="80">' +
+    '<textarea id="sk-new-content" class="text-input" placeholder="' + T('内容（注入到会话的文字）') + '" rows="4" maxlength="20000"></textarea>' +
+    '<div class="cell-row" style="gap:12px;padding:0">' +
+      '<label><input type="radio" name="sk-new-scope" value="global" checked> ' + T('全局') + '</label>' +
+      '<label><input type="radio" name="sk-new-scope" value="session"> ' + T('会话') + '</label>' +
+    '</div>' +
+    '<button type="button" class="btn" id="btn-sk-add">' + T('添加') + '</button>' +
+  '</div></div>';
+  const listRows = all.length ? all.map((s) => {
+    const injectBtn = (curSid && curMid && (s.visible_to || []).includes(session(curMid, curSid) ? session(curMid, curSid).kind : 'claude'))
+      ? '<button type="button" class="ghost btn-inject-skill" data-act="skill-inject" data-id="' + esc(s.id) + '" data-m="' + esc(curMid) + '" data-sid="' + esc(curSid) + '">' + T('注入') + '</button>'
+      : '';
+    return '<div class="cell"><span class="grow"><b>' + esc(s.name) + '</b><div class="sub">' +
+      esc(s.scope === 'global' ? T('全局') : (T('会话 ') + (s.session || ''))) + ' · ' + (s.visible_to || []).join('/') + '</div></span>' +
+      injectBtn +
+      '<button type="button" class="ghost" data-sk-view="' + esc(s.id) + '">' + ic('chev') + '</button>' +
+    '</div>' +
+    '<div class="sk-detail" id="sk-' + esc(s.id) + '" hidden>' +
+      '<div class="cell" style="flex-direction:column;align-items:flex-start"><pre class="sh-err" style="white-space:pre-wrap;font-size:13px;overflow:auto;max-height:200px">' + esc(s._content || '') + '</pre>' +
+      '<div class="cell-row" style="padding:0;gap:8px">' +
+        '<button type="button" class="ghost" data-sk-load="' + esc(s.id) + '">' + T('加载内容') + '</button>' +
+        '<button type="button" class="ghost" style="color:var(--c-err)" data-sk-del="' + esc(s.id) + '">' + T('删除') + '</button>' +
+      '</div></div>' +
+    '</div>';
+  }).join('') : '<div class="cell sub">' + T('暂无技能') + '</div>';
+  setHTML($('#set-skills'), addRow + '<div class="g-h">' + T('已有技能') + '</div><div class="group">' + listRows + '</div>');
+  const addBtn = $('#btn-sk-add');
+  if (addBtn) addBtn.onclick = () => {
+    const name = ($('#sk-new-name').value || '').trim();
+    const content = ($('#sk-new-content').value || '').trim();
+    const scope = ($$('#set-skills input[name=sk-new-scope]').find((r) => r.checked) || {}).value || 'global';
+    if (!name || !content) return;
+    send({ op: 'skill_add', name, content, scope, session: scope === 'session' ? curSid : null });
+    $('#sk-new-name').value = ''; $('#sk-new-content').value = '';
+  };
+  for (const b of $$('[data-sk-view]', $('#set-skills'))) {
+    b.onclick = () => {
+      const sid = b.dataset.skView; const detail = $('#sk-' + sid);
+      if (!detail) return;
+      const wasHidden = detail.hidden; detail.hidden = !wasHidden;
+      if (!wasHidden) return;
+      // load content if not yet fetched
+      const sk = (S.skills || []).find((x) => x.id === sid);
+      if (sk && sk._content !== undefined) return;
+      const idx = (S.skills || []).findIndex((x) => x.id === sid);
+      if (idx < 0) return;
+      send({ op: 'skill_get', id: sid });
+    };
+  }
+  for (const b of $$('[data-sk-del]', $('#set-skills'))) b.onclick = () => { if (confirm(T('确认删除？'))) send({ op: 'skill_remove', id: b.dataset.skDel }); };
+  for (const b of $$('[data-sk-load]', $('#set-skills'))) b.onclick = () => send({ op: 'skill_get', id: b.dataset.skLoad });
 }
 function memMeter(ov) {
   if (!ov.budget) return '';
@@ -3763,6 +3887,58 @@ function openMemory(m) {
   renderMemory();
   openSheet($('#dlg-mem'));
 }
+
+// ---- todos sheet -----------------------------------------------------------
+const TODOS = { filterDone: false, editId: null };
+function openTodos(id, startNew) {
+  TODOS.editId = id || null;
+  renderTodos(startNew);
+  openSheet($('#dlg-todos'));
+}
+function renderTodos(autoNew) {
+  const all = S.todos || [];
+  const show = TODOS.filterDone ? all : all.filter((t) => !t.done || !t.hidden);
+  const v = S.view;
+  const curSid = v ? v.sid : null;
+  const curMid = v ? v.m : null;
+  let rows = show.map((t) => {
+    const dur = t.duration >= 86400 ? Math.floor(t.duration / 86400) + T('天') :
+                t.duration >= 3600 ? Math.floor(t.duration / 3600) + T('小时') :
+                t.duration >= 60 ? Math.floor(t.duration / 60) + T('分') : '';
+    return '<div class="cell todo-row" data-id="' + esc(t.id) + '">' +
+      '<button type="button" class="todo-done" data-act="todos-toggle" data-id="' + esc(t.id) + '" aria-label="' + T('完成') + '">' +
+        (t.done ? ic('check') : '<span class="todo-circle"></span>') + '</button>' +
+      '<span class="grow todo-title" style="text-decoration:' + (t.done ? 'line-through' : 'none') + ';opacity:' + (t.done ? '.5' : '1') + '">' + esc(t.title) +
+        (t.session ? ' <span class="tag">' + esc(t.session) + '</span>' : '') + '</span>' +
+      (dur ? '<span class="sub">' + esc(dur) + '</span>' : '') +
+      '<button type="button" class="ghost" data-act="todos-del" data-id="' + esc(t.id) + '" aria-label="' + T('删除') + '">' + ic('x') + '</button>' +
+    '</div>';
+  }).join('');
+  if (!show.length) rows = '<div class="empty">' + T('暂无待办') + '</div>';
+  const addForm = '<div class="g-h">' + T('新建待办') + '</div>' +
+    '<div class="group"><div class="cell stack">' +
+      '<input id="todo-new-title" class="text-input" placeholder="' + T('标题') + '" maxlength="300">' +
+      (curSid ? '<label class="cell-row" style="padding:0"><input type="checkbox" id="todo-new-link"> <span>' + T('关联当前会话 ') + esc(curSid) + '</span></label>' : '') +
+      '<button type="button" class="btn" id="btn-todo-add">' + T('添加') + '</button>' +
+    '</div></div>';
+  const viewToggle = '<button type="button" class="ghost" id="btn-todo-filter" style="font-size:13px">' +
+    (TODOS.filterDone ? T('显示全部') : T('显示已完成')) + '</button>';
+  setHTML($('#todos-body'), addForm + '<div class="g-h" style="display:flex;align-items:center"><span class="grow">' + T('待办列表') + '</span>' + viewToggle + '</div><div class="group">' + rows + '</div>');
+  if (autoNew) setTimeout(() => $('#todo-new-title') && $('#todo-new-title').focus(), 50);
+  const addBtn = $('#btn-todo-add');
+  if (addBtn) addBtn.onclick = () => {
+    const title = ($('#todo-new-title').value || '').trim();
+    if (!title) return;
+    const linked = curSid && $('#todo-new-link') && $('#todo-new-link').checked;
+    send({ op: 'todos_add', title, session: linked ? curSid : null });
+    $('#todo-new-title').value = '';
+  };
+  const fBtn = $('#btn-todo-filter');
+  if (fBtn) fBtn.onclick = () => { TODOS.filterDone = !TODOS.filterDone; renderTodos(); };
+}
+
+// refresh todos sheet when state arrives
+const _todoOrigOnMsg = window._todoOnMsg; // no-op guard
 const KIND_NAMES = { message: T('对话'), tool_call: T('工具调用'), tool_result: T('工具输出'), document: T('文档'), memory: T('记忆') };
 function renderMemory() {
   const body = $('#mem-body'); const mc = S.byId[MEM.m];

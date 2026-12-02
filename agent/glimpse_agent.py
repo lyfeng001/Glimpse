@@ -55,7 +55,10 @@ STRIP_ENV = ("CLAUDECODE", "CLAUDE_CODE_", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUD
 CLAUDE_HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification",
                       "PermissionRequest", "Stop", "StopFailure", "SessionEnd")
 CODEX_FLAGS = ["-c", "tui.notifications=true", "-c", 'tui.notification_method="osc9"',
-               "-c", 'tui.notification_condition="always"']
+               "-c", 'tui.notification_condition="always"',
+               # no upgrade prompt at startup: Enter on it (a key swap types "继续") runs `npm install -g
+               # @openai/codex`, and a restart in the middle of that leaves no codex binary at all
+               "-c", "check_for_update_on_startup=false"]
 DEFAULT_PRESETS = {"claude": {"argv": ["claude"]}, "codex": {"argv": ["codex"]}, "shell": {"argv": []}}
 DETACH_KEY = b"\x1d"              # Ctrl-]
 # Language of what the daemon writes for people: system lines in chat, statuses, notification titles and errors.
@@ -101,6 +104,7 @@ MENU_SETTLE = 0.15                # the screen is parsed for a menu once output 
 MENU_MAX_WAIT = 0.5               # ... or at least this often while output never pauses (claude's animated logo)
 MENU_KEYS = {"esc": b"\x1b", "s": b"s"}
 INIT_CMDS_MAX = 4
+DAEMON_LOCK_WAIT = 2.0            # s a new daemon waits for the one it replaces to let go of the lock
 
 
 def project_dir():
@@ -381,7 +385,8 @@ class Screen:
 
 
 # interactive pickers drawn by claude / codex (/model, /effort, approval prompts ...)
-MENU_FOOTER_RE = re.compile(r"esc to cancel|esc back|enter to confirm|enter select", re.I)
+# "enter continue · esc skip" is codex's upgrade prompt: a menu, so nothing types Enter into it by itself
+MENU_FOOTER_RE = re.compile(r"esc to cancel|esc back|enter to confirm|enter select|enter continue", re.I)
 MENU_OPT_RE = re.compile(r"^(\s*)([❯›>▶]\s*)?(\d{1,2})\.\s+(\S.*?)(?:\s{2,}(\S.*))?$")
 MENU_CURRENT_RE = re.compile(r"\s*(✔|✓|\(current\))\s*")
 BOX_ONLY_RE = re.compile(r"^[\s─-▟←-⇿·•●○◯…-]*$")
@@ -691,7 +696,8 @@ HOOK_RELAY = r'''
 import json,os,socket,sys
 try:
     ev=json.loads(sys.stdin.read() or "{}")
-    p=os.environ.get("GLIMPSE_SOCK","");sid=os.environ.get("GLIMPSE_SID","")
+    a=sys.argv[1:3]
+    p,sid=(a if len(a)==2 else (os.environ.get("GLIMPSE_SOCK",""),os.environ.get("GLIMPSE_SID","")))
     if p and sid:
         w=ev.get("hook_event_name")=="PermissionRequest"
         s=socket.socket(socket.AF_UNIX);s.settimeout(float(os.environ.get("GLIMPSE_APPROVAL_WAIT","600"))+10 if w else 5)
@@ -713,16 +719,19 @@ except Exception:
 '''
 
 
-def hook_command():
+def hook_command(sock=None, sid=None):
+    """sock / sid are written into the command: the environment of a claude process can belong to another session
+    (claude's own background daemon, started from one session, runs the later ones with that session's env)."""
     py = sys.executable or "python3"
-    return "%s -c %s" % (shlex.quote(py), shlex.quote(HOOK_RELAY.strip()))
+    cmd = "%s -c %s" % (shlex.quote(py), shlex.quote(HOOK_RELAY.strip()))
+    return cmd + (" %s %s" % (shlex.quote(sock), shlex.quote(sid)) if sock and sid else "")
 
 
-def claude_hook_settings(approval_wait):
+def claude_hook_settings(approval_wait, sock=None, sid=None):
     out = {}
     for ev in CLAUDE_HOOK_EVENTS:
         t = int(approval_wait) + 30 if ev == "PermissionRequest" else 10
-        out[ev] = [{"hooks": [{"type": "command", "command": hook_command(), "timeout": t}]}]
+        out[ev] = [{"hooks": [{"type": "command", "command": hook_command(sock, sid), "timeout": t}]}]
     return out
 
 
@@ -741,7 +750,7 @@ def private_dir():
     return _PRIV
 
 
-def prepare_claude_argv(argv, sid, sdir, env_extra=None, approval_wait=600, allow=None, key_file=None):
+def prepare_claude_argv(argv, sid, sdir, env_extra=None, approval_wait=600, allow=None, key_file=None, sock=None):
     """Merge our hooks into the --settings file the user launches claude with.
 
     claude only honours the last --settings flag, so the user's file (which carries
@@ -768,7 +777,7 @@ def prepare_claude_argv(argv, sid, sdir, env_extra=None, approval_wait=600, allo
         del argv[idx:idx + 2]
     merged = dict(base)
     hooks = {k: list(v) for k, v in (base.get("hooks") or {}).items()}
-    for ev, entry in claude_hook_settings(approval_wait).items():
+    for ev, entry in claude_hook_settings(approval_wait, sock, sid).items():
         hooks.setdefault(ev, []).extend(entry)
     merged["hooks"] = hooks
     if allow:
@@ -1548,7 +1557,8 @@ class Session:
             argv, self.settings_file = prepare_claude_argv(argv, self.sid, self.d.sdir, None if hot else self.env,
                                                            self.d.approval_wait,
                                                            self.d.memory.claude_allow(self) + self.d.ext.claude_allow(self),
-                                                           key_file=self.key_file if hot else None)
+                                                           key_file=self.key_file if hot else None,
+                                                           sock=self.d.sock_name)
         shell = env.get("SHELL")
         if not shell:
             try:
@@ -1914,8 +1924,10 @@ class Session:
             resume, done = self.restart_req
             self._respawn(resume, done)
             return
-        if self.resumed_at and code not in (0, None) and not self.killed and now() - self.resumed_at < 20:
-            # `--resume` / `codex resume` failed right away (conversation not found, ...): start fresh instead
+        if self.resumed_at and code not in (0, None, 126, 127) and not self.killed and now() - self.resumed_at < 20:
+            # `--resume` / `codex resume` failed right away (conversation not found, ...): start fresh instead.
+            # 126 / 127 is the shell saying it cannot run claude / codex at all (a half-finished upgrade): the
+            # conversation is fine, so keep its id and let a restart resume it once the program is back
             self.resumed_at = None
             it = self.add_chat("system", tr("—— 无法恢复原对话，已开始新对话 ——"))
             if it:
@@ -3606,6 +3618,9 @@ class Daemon:
     def __init__(self, sock_name, sdir):
         self.sock_name = sock_name     # "@name" = linux abstract socket
         self.sdir = sdir               # None = keep no files
+        self.lock_fd = None            # daemon_lock(), held while this daemon lives
+        self.sock_ino = None           # inode of the socket file we listen on (check_sock)
+        self.sock_warned = False
         FS_PRIVATE.update(fs_private_paths(sdir))      # the files view never shows these without 显示内容
         self.sessions = {}
         self.order = []
@@ -3626,30 +3641,72 @@ class Daemon:
 
     # --- plumbing
     def listen(self):
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         if self.sock_name.startswith("@"):
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.bind("\0" + self.sock_name[1:])
+            s.listen(16)
         else:
-            # never steal the socket of a live daemon (two clients racing to start one)
+            # one daemon per state dir: a second one would restore the same saved sessions again (two processes
+            # on one conversation) and take the socket path from the first
+            self.lock_fd = daemon_lock(self.sock_name)
             try:
-                connect(self.sock_name, timeout=1).close()
-                raise RuntimeError("daemon already running")
-            except OSError:
-                pass
-            try:
-                os.unlink(self.sock_name)
-            except OSError:
-                pass
+                s = self.bind_path()
+            except BaseException:
+                if self.lock_fd is not None:
+                    os.close(self.lock_fd)
+                    self.lock_fd = None
+                raise
+        s.setblocking(False)
+        set_cloexec(s.fileno())
+        self.lsock = s
+        self.sel.register(s, selectors.EVENT_READ, ("listen", None))
+
+    def bind_path(self):
+        """A listening socket at the path. A stale socket file there is replaced, a live daemon's never (two
+        clients racing to start one)."""
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock_free(self.sock_name)
             old = os.umask(0o177)
             try:
                 s.bind(self.sock_name)
             finally:
                 os.umask(old)
-        s.listen(16)
+            s.listen(16)
+            self.sock_ino = os.stat(self.sock_name).st_ino
+        except BaseException:
+            s.close()
+            raise
+        return s
+
+    def check_sock(self):
+        """The socket path gone or replaced (unlinked by a cleanup, a sandboxed client...): bind it again, else
+        every hook and client finds no daemon and starts another."""
+        if self.sock_name.startswith("@") or not self.sock_ino:
+            return
+        try:
+            if os.stat(self.sock_name).st_ino == self.sock_ino:
+                return
+        except OSError:
+            pass
+        try:
+            s = self.bind_path()
+        except (OSError, RuntimeError) as e:
+            if not self.sock_warned:
+                sys.stderr.write("glimpse: cannot bind %s again: %s\n" % (self.sock_name, e))
+                self.sock_warned = True
+            return
+        self.sock_warned = False
+        try:
+            self.sel.unregister(self.lsock)
+        except (KeyError, ValueError):
+            pass
+        self.lsock.close()
         s.setblocking(False)
         set_cloexec(s.fileno())
         self.lsock = s
         self.sel.register(s, selectors.EVENT_READ, ("listen", None))
+        sys.stderr.write("glimpse: socket %s was gone, listening again\n" % self.sock_name)
 
     def _mask(self, c):
         return selectors.EVENT_READ | (selectors.EVENT_WRITE if c.wbuf else 0)
@@ -4564,6 +4621,7 @@ class Daemon:
         if t - getattr(self, "_saved_at", 0) > 2:
             self._saved_at = t
             self.save_state()
+            self.check_sock()
         while self.bg_done:
             cb, res, err = self.bg_done.pop(0)
             try:
@@ -4719,6 +4777,47 @@ def connect(addr, timeout=None):
         raise OSError("glimpse: %s is owned by another user" % addr)
     s.settimeout(None)
     return s
+
+
+def daemon_lock(sock_name, wait=None):
+    """flock on <socket>.lock, held for the daemon's life (the kernel drops it when the process dies).
+    RuntimeError when another daemon still holds it after `wait` s (a replaced daemon may still be exiting);
+    None where the file system has no flock."""
+    fd = os.open(sock_name + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    end = now() + (DAEMON_LOCK_WAIT if wait is None else wait)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if now() >= end:
+                os.close(fd)
+                raise RuntimeError("daemon already running")
+            time.sleep(0.05)
+        except OSError:
+            os.close(fd)
+            return None
+    set_cloexec(fd)                   # a session's process must not keep the lock after the daemon is gone
+    os.ftruncate(fd, 0)
+    os.write(fd, b"%d\n" % os.getpid())
+    return fd
+
+
+def sock_free(path):
+    """Remove a stale socket file so it can be bound. Only a socket nobody listens on (connection refused) or
+    a missing one counts as stale: any other error (EPERM in a sandbox, a timeout) may hide a live daemon."""
+    try:
+        connect(path, timeout=1).close()
+    except (FileNotFoundError, ConnectionRefusedError):
+        pass
+    except OSError as e:
+        raise RuntimeError("cannot check %s: %s" % (path, e))
+    else:
+        raise RuntimeError("daemon already running")
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
 
 
 def start_daemon(addr, sdir):
@@ -5251,7 +5350,11 @@ def cmd_wrap(argv):
     full = merge_wrap_argv(base, extra)
     print("[glimpse] %s via Glimpse%s, key: %s   (plain run: GLIMPSE=0 %s ...)" % (
         kind, " (resume %s)" % rid if rid else "", key or "default", kind))
-    start_session(kind, os.getcwd(), None, full, rid, env, key)
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = os.path.expanduser("~")
+    start_session(kind, cwd, None, full, rid, env, key)
 
 
 SHELL_INIT = r'''# Glimpse shell integration: `claude` and `codex` typed at the prompt run as Glimpse sessions

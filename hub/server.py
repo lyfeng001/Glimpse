@@ -25,7 +25,10 @@ import config as C  # noqa: E402
 from auth import PAIR_TTL, Auth  # noqa: E402
 import keybalance as KB  # noqa: E402
 import schedule as SC  # noqa: E402
+import todos as TD  # noqa: E402
+import skills as SK  # noqa: E402
 import webpush  # noqa: E402
+import gemini_proxy as GP  # noqa: E402
 from machines import Machine  # noqa: E402
 import machines as M  # noqa: E402
 
@@ -383,7 +386,12 @@ class Hub:
         self.key_swaps = {}        # (machine, sid) -> times of automatic swaps (loop guard)
         self.key_rates = KB.RateTracker()   # measured 7-day spend rate per key (from successive usage polls)
         self.key_moved = {}        # (machine, sid) -> last balancing move
+        self.gemini_proxies = {}   # key name -> GP.GeminiProxy (started lazily by env_for)
         self.sched_path = os.path.join(DATA, "schedules.json")
+        self.todos_path = os.path.join(DATA, "todos.json")
+        self.todos = self._load_todos()      # list of todo dicts
+        self.skills_path = os.path.join(DATA, "skills.json")
+        self.skills = self._load_skills()    # list of skill dicts (content included; never sent in bulk)
         self.sched_runs = self._load_sched()    # task id -> {"last": ts, "sid", "m", "error", "skipped"}
         self.sched_busy = set()                 # task ids starting right now
         self.bg = []
@@ -420,6 +428,138 @@ class Hub:
 
     def _save_sched(self):
         C.write_secret(self.sched_path, json.dumps(self.sched_runs))
+
+    # --- todos (data/todos.json)
+    def _load_todos(self):
+        try:
+            with open(self.todos_path) as f:
+                d = json.load(f)
+            return d.get("todos") if isinstance(d, dict) and isinstance(d.get("todos"), list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _save_todos(self):
+        C.write_secret(self.todos_path, json.dumps({"v": 1, "todos": self.todos}))
+
+    def todos_view(self):
+        """Todos enriched with current duration, ready for the state broadcast."""
+        now = time.time()
+        out = []
+        for t in self.todos:
+            d = dict(t)
+            if t.get("done") and t.get("done_at") and t.get("created_at"):
+                d["duration"] = round(t["done_at"] - t["created_at"])
+            elif t.get("created_at"):
+                d["duration"] = round(now - t["created_at"])
+            out.append(d)
+        return out
+
+    async def todos_op(self, p, op, msg):
+        tid = msg.get("id")
+        if op == "todos_add":
+            item = TD.check(msg)
+            self.todos.append(item)
+            self._save_todos()
+            self.state_dirty.set()
+            p.send({"t": "todos_ok", "op": op, "id": item["id"]})
+        elif op == "todos_update":
+            item = next((x for x in self.todos if x.get("id") == tid), None)
+            if not item:
+                raise ValueError(tr("待办不存在"))
+            updated = TD.check(dict(item, **{k: v for k, v in msg.items() if k != "op"}))
+            self.todos = [updated if x.get("id") == tid else x for x in self.todos]
+            self._save_todos()
+            self.state_dirty.set()
+            p.send({"t": "todos_ok", "op": op, "id": tid})
+        elif op == "todos_remove":
+            self.todos = [x for x in self.todos if x.get("id") != tid]
+            self._save_todos()
+            self.state_dirty.set()
+            p.send({"t": "todos_ok", "op": op, "id": tid})
+        elif op == "todos_toggle_done":
+            item = next((x for x in self.todos if x.get("id") == tid), None)
+            if not item:
+                raise ValueError(tr("待办不存在"))
+            done = not item.get("done")
+            updated = dict(item, done=done, done_at=time.time() if done else None)
+            self.todos = [updated if x.get("id") == tid else x for x in self.todos]
+            self._save_todos()
+            self.state_dirty.set()
+            p.send({"t": "todos_ok", "op": op, "id": tid, "done": done})
+        elif op == "todos_toggle_hidden":
+            item = next((x for x in self.todos if x.get("id") == tid), None)
+            if not item:
+                raise ValueError(tr("待办不存在"))
+            updated = dict(item, hidden=not item.get("hidden"))
+            self.todos = [updated if x.get("id") == tid else x for x in self.todos]
+            self._save_todos()
+            self.state_dirty.set()
+            p.send({"t": "todos_ok", "op": op, "id": tid})
+        else:
+            p.send({"t": "error", "msg": "unknown todos op %s" % op})
+
+    # --- skills (data/skills.json)
+    def _load_skills(self):
+        try:
+            with open(self.skills_path) as f:
+                d = json.load(f)
+            return d.get("skills") if isinstance(d, dict) and isinstance(d.get("skills"), list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _save_skills(self):
+        C.write_secret(self.skills_path, json.dumps({"v": 1, "skills": self.skills}))
+
+    def skills_view(self):
+        """Skills list without content (content served on-demand via skill_get)."""
+        return [{"id": s["id"], "name": s["name"], "scope": s["scope"],
+                 "session": s.get("session"), "visible_to": s.get("visible_to", []),
+                 "created_at": s.get("created_at"), "updated_at": s.get("updated_at")}
+                for s in self.skills]
+
+    async def skills_op(self, p, op, msg):
+        sid = msg.get("id")
+        if op == "skill_add":
+            item = SK.check(msg, existing_ids=[s["id"] for s in self.skills])
+            self.skills.append(item)
+            self._save_skills()
+            self.state_dirty.set()
+            p.send({"t": "skill_ok", "op": op, "id": item["id"]})
+        elif op == "skill_update":
+            item = next((s for s in self.skills if s.get("id") == sid), None)
+            if not item:
+                raise ValueError(tr("技能不存在"))
+            updated = SK.check(dict(item, **{k: v for k, v in msg.items() if k != "op"}))
+            self.skills = [updated if s.get("id") == sid else s for s in self.skills]
+            self._save_skills()
+            self.state_dirty.set()
+            p.send({"t": "skill_ok", "op": op, "id": sid})
+        elif op == "skill_remove":
+            self.skills = [s for s in self.skills if s.get("id") != sid]
+            self._save_skills()
+            self.state_dirty.set()
+            p.send({"t": "skill_ok", "op": op, "id": sid})
+        elif op == "skill_get":
+            item = next((s for s in self.skills if s.get("id") == sid), None)
+            if not item:
+                raise ValueError(tr("技能不存在"))
+            p.send({"t": "skill", "skill": item})
+        elif op == "skill_inject":
+            # Type a skill's content directly into a live session
+            item = next((s for s in self.skills if s.get("id") == sid), None)
+            if not item:
+                raise ValueError(tr("技能不存在"))
+            m_id = msg.get("m")
+            m = self.machines.get(m_id)
+            if not m:
+                raise ValueError(tr("机器不存在"))
+            session_sid = msg.get("sid")
+            if not m.sessions.get(session_sid):
+                raise ValueError(tr("会话不存在"))
+            m.write({"op": "text", "sid": session_sid, "text": item["content"]})
+            p.send({"t": "skill_ok", "op": op, "id": sid})
+        else:
+            p.send({"t": "error", "msg": "unknown skills op %s" % op})
 
     def sched_tasks(self):
         return [x for x in self.cfg.get("schedules") or [] if isinstance(x, dict) and isinstance(x.get("id"), str)]
@@ -613,6 +753,10 @@ class Hub:
         for p in self.cfg["keys"].get("profiles") or []:
             if p.get("name"):
                 k = {"name": p["name"]}
+                if p.get("kind"):
+                    k["kind"] = p["kind"]           # e.g. "gemini" — tells the UI which capabilities apply
+                if p.get("auth"):
+                    k["auth"] = p["auth"]
                 u = self.key_usage.get(p["name"])
                 if u:
                     k["usage"] = u
@@ -718,11 +862,18 @@ class Hub:
     async def continue_after_swap(self, m, sid, hot):
         # a restart needs the TUI ready; a live swap waits until claude re-read the key file
         await asyncio.sleep(5 if hot else 3)
+        ready = False
         for _ in range(40):
             s = m.sessions.get(sid) or {}
             if s.get("status") in ("idle", "error") and not s.get("menu"):
+                ready = True
                 break
             await asyncio.sleep(1)
+        if not ready:
+            # something is on screen (a picker, an upgrade prompt): typing would answer that, not continue the
+            # conversation. Codex's startup prompt would run `npm install -g @openai/codex` on Enter
+            log.info("%s/%s: not ready after the key swap, not continuing by itself", m.id, sid)
+            return
         try:
             m.write({"op": "text", "sid": sid, "text": "continue" if HUB_LANG[0] == "en" else "继续"})
         except ConnectionError:
@@ -835,18 +986,35 @@ class Hub:
         while True:
             again = KEY_USAGE_EVERY
             for p in list(self.cfg["keys"].get("profiles") or []):
-                if p.get("name") and p.get("value"):
-                    u = KB.merge_usage(self.key_usage.get(p["name"]), await self.fetch_key_usage(p["value"]))
-                    self.key_usage[p["name"]] = u
-                    self.key_rates.observe(p["name"], u)
-                    if u.get("stale") or u.get("transient"):
-                        again = KEY_USAGE_RETRY
-                    self.state_dirty.set()
+                name = p.get("name")
+                if not name:
+                    continue
+                if p.get("kind") == "gemini":
+                    # Gemini key: read from local accounting file or OAuth endpoint, no remote usage_url
+                    u = await self._fetch_gemini_key_usage(p)
+                else:
+                    if not p.get("value"):
+                        continue
+                    u = KB.merge_usage(self.key_usage.get(name), await self.fetch_key_usage(p["value"]))
+                self.key_usage[name] = u
+                self.key_rates.observe(name, u)
+                if u.get("stale") or u.get("transient"):
+                    again = KEY_USAGE_RETRY
+                self.state_dirty.set()
             self.key_usage_wake.clear()
             try:
                 await asyncio.wait_for(self.key_usage_wake.wait(), again)
             except asyncio.TimeoutError:
                 pass
+
+    async def _fetch_gemini_key_usage(self, profile):
+        """Usage for one Gemini key: local accounting (API key path) or OAuth quota endpoint."""
+        name = profile.get("name", "")
+        auth = profile.get("auth", "apikey")
+        if auth == "oauth":
+            out_proxy = profile.get("proxy") or None
+            return await GP.fetch_gemini_oauth_usage(self.http, out_proxy=out_proxy)
+        return GP.read_gemini_usage(DATA, name)
 
     def env_for(self, kind, key_name):
         if kind not in ("claude", "codex") or not key_name:
@@ -854,7 +1022,38 @@ class Hub:
         p = C.profile(self.cfg, key_name)
         if not p:
             raise ValueError(tr("没有名为 %s 的 Key", key_name))
+        # Gemini key: only claude sessions; return ANTHROPIC_BASE_URL pointing to local proxy
+        if p.get("kind") == "gemini":
+            if kind != "claude":
+                raise ValueError(tr("Gemini Key 只能用于 Claude Code 会话"))
+            proxy = self._get_gemini_proxy(key_name, p)
+            if proxy is None:
+                raise ValueError(tr("Gemini 代理启动失败"))
+            return {
+                "ANTHROPIC_BASE_URL": proxy.base_url + "/v1",
+                "ANTHROPIC_API_KEY": "gemini-via-glimpse",
+            }
         return C.key_env(self.cfg, kind, p.get("value"))
+
+    def _get_gemini_proxy(self, key_name, profile):
+        """Return a started GeminiProxy for this key, starting one if needed."""
+        px = self.gemini_proxies.get(key_name)
+        if px and px.port:
+            return px
+        # Must be called from an async context (startup or phone_op); schedule start.
+        # At Hub.__init__ time the event loop isn't running, so this is lazy.
+        value = profile.get("value") or ""
+        auth = profile.get("auth", "apikey")
+        out_proxy = profile.get("proxy") or None
+        px = GP.GeminiProxy(key_name, value, DATA, out_proxy=out_proxy, auth=auth)
+        self.gemini_proxies[key_name] = px
+        # Fire and forget start in the running loop
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(px.start())
+        except RuntimeError:
+            pass  # no loop yet; proxy will be started in startup()
+        return px  # port=0 until async start() completes; callers should await readiness
 
     # --- machine side
     def options(self):
@@ -870,6 +1069,7 @@ class Hub:
     def state(self):
         return {"t": "state", "hub": {"version": VERSION, "web": WEB_BUILD, "lang": self.lang()}, "keys": self.keys_view(), "balance": self.balance_view(),
                 "options": self.options(), "schedules": self.sched_view(), "extensions": self.ext_view(),
+                "todos": self.todos_view(), "skills": self.skills_view(),
                 "machines": [self.machines[k].info(self.presets_view(self.machines[k])) for k in self.order]}
 
     def on_machine_state(self, m):
@@ -1054,6 +1254,18 @@ class Hub:
         if op in ("sched_save", "sched_remove", "sched_run"):
             try:
                 await self.sched_op(p, op, msg)
+            except ValueError as e:
+                p.send({"t": "error", "op": op, "msg": str(e)})
+            return
+        if op in ("todos_add", "todos_update", "todos_remove", "todos_toggle_done", "todos_toggle_hidden"):
+            try:
+                await self.todos_op(p, op, msg)
+            except ValueError as e:
+                p.send({"t": "error", "op": op, "msg": str(e)})
+            return
+        if op in ("skill_add", "skill_update", "skill_remove", "skill_get", "skill_inject"):
+            try:
+                await self.skills_op(p, op, msg)
             except ValueError as e:
                 p.send({"t": "error", "op": op, "msg": str(e)})
             return
@@ -1494,6 +1706,11 @@ class Hub:
             env = C.key_env(self.cfg, kind, value)
         elif msg.get("key"):
             key = msg["key"]
+            # gemini ↔ non-gemini keys cannot back one session: different protocol path
+            new_prof = C.profile(self.cfg, key) or {}
+            old_prof = C.profile(self.cfg, s.get("key") or "") or {}
+            if new_prof.get("kind") != old_prof.get("kind") and (new_prof.get("kind") == "gemini" or old_prof.get("kind") == "gemini"):
+                raise ValueError(tr("Gemini Key 不能与其他 Key 互换（协议不同）"))
             env = self.env_for(kind, key)
         # after a failure (usually the key): restart, a live swap would only take effect after the next message
         cold = env is not None and s.get("status") == "error"
@@ -1899,7 +2116,14 @@ class Hub:
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
         self.bg = [asyncio.ensure_future(self.state_loop()), asyncio.ensure_future(self.config_watch_loop()),
                    asyncio.ensure_future(self.code_watch_loop()), asyncio.ensure_future(self.sched_loop())]
-        if self.cfg["keys"].get("usage_url"):
+        # pre-start proxies for every configured gemini key, so the first session has a base_url at once
+        for p in self.cfg["keys"].get("profiles") or []:
+            if p.get("kind") == "gemini" and p.get("name"):
+                px = GP.GeminiProxy(p["name"], p.get("value") or "", DATA,
+                                    out_proxy=p.get("proxy") or None, auth=p.get("auth", "apikey"))
+                self.gemini_proxies[p["name"]] = px
+                await px.start()
+        if self.cfg["keys"].get("usage_url") or any(p.get("kind") == "gemini" for p in self.cfg["keys"].get("profiles") or []):
             t = asyncio.ensure_future(self.key_usage_loop())
             t._kul = True
             self.bg.append(t)
@@ -1911,6 +2135,8 @@ class Hub:
             t.cancel()
         for m in self.machines.values():
             await m.stop()
+        for px in self.gemini_proxies.values():
+            await px.stop()
         await self.http.close()
 
 

@@ -104,6 +104,108 @@ def test_hook_relay_command_is_valid_python():
     compile(parts[2], "relay", "exec")
 
 
+@pytest.fixture
+def sock_dir():
+    # macOS caps a unix socket path at 104 bytes: pytest's tmp_path is too long
+    import shutil
+    import tempfile
+    d = tempfile.mkdtemp(prefix="gl", dir="/tmp")
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
+
+
+def test_hook_command_carries_its_session(tmp_path, sock_dir):
+    # claude's own background daemon runs later sessions with the env of the session that started it: the
+    # hook must report to the session whose settings file it is in, not to $GLIMPSE_SID
+    import shlex
+    import socket
+    import subprocess
+    import threading
+    sock = os.path.join(sock_dir, "a.sock")
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(sock)
+    srv.listen(1)
+    got = []
+
+    def serve():
+        c, _ = srv.accept()
+        b = b""
+        while b"\n" not in b:
+            b += c.recv(65536)
+        got.append(json.loads(b))
+        c.sendall(b'{"t":"ok"}\n')
+        c.close()
+    th = threading.Thread(target=serve)
+    th.start()
+    cmd = A.hook_command(sock, "abc123")
+    assert shlex.split(cmd)[3:] == [sock, "abc123"]
+    env = dict(os.environ, GLIMPSE_SID="other1", GLIMPSE_SOCK=str(tmp_path / "nope.sock"))
+    subprocess.run(cmd, shell=True, input=b'{"hook_event_name":"Stop"}', env=env, timeout=20)
+    th.join(5)
+    srv.close()
+    assert got and got[0]["sid"] == "abc123" and got[0]["ev"]["hook_event_name"] == "Stop"
+    argv, path = A.prepare_claude_argv(["claude"], "abc123", str(tmp_path), sock=sock)
+    hook = json.load(open(path))["hooks"]["Stop"][0]["hooks"][0]["command"]
+    assert shlex.split(hook)[3:] == [sock, "abc123"]
+
+
+def _close_daemon(d):
+    d.lsock.close()
+    if d.lock_fd is not None:
+        os.close(d.lock_fd)
+
+
+def test_second_daemon_refuses_to_start(tmp_path, sock_dir, monkeypatch):
+    monkeypatch.setattr(A, "DAEMON_LOCK_WAIT", 0.1)
+    sock = os.path.join(sock_dir, "agent.sock")
+    d1 = A.Daemon(sock, str(tmp_path))
+    d1.listen()
+    try:
+        assert d1.lock_fd is not None
+        with pytest.raises(RuntimeError):
+            A.Daemon(sock, str(tmp_path)).listen()          # lock held
+        os.unlink(sock)                                     # path gone, first daemon still alive
+        with pytest.raises(RuntimeError):
+            A.Daemon(sock, str(tmp_path)).listen()          # still refused: no second set of sessions
+    finally:
+        _close_daemon(d1)
+    d3 = A.Daemon(sock, str(tmp_path))                      # first one gone: a stale socket file is fine
+    d3.listen()
+    _close_daemon(d3)
+
+
+def test_sock_free_keeps_a_socket_it_cannot_check(tmp_path, monkeypatch):
+    p = tmp_path / "agent.sock"
+    p.write_text("")
+
+    def denied(addr, timeout=None):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(A, "connect", denied)
+    with pytest.raises(RuntimeError):
+        A.sock_free(str(p))
+    assert p.exists()                                       # EPERM may hide a live daemon: not removed
+
+    def refused(addr, timeout=None):
+        raise ConnectionRefusedError(61, "Connection refused")
+    monkeypatch.setattr(A, "connect", refused)
+    A.sock_free(str(p))
+    assert not p.exists()
+
+
+def test_daemon_binds_its_socket_again_when_the_path_is_gone(tmp_path, sock_dir):
+    sock = os.path.join(sock_dir, "agent.sock")
+    d = A.Daemon(sock, str(tmp_path))
+    d.listen()
+    try:
+        d.check_sock()                                      # nothing to do
+        os.unlink(sock)
+        d.check_sock()
+        assert os.path.exists(sock) and os.stat(sock).st_ino == d.sock_ino
+        A.connect(sock, timeout=1).close()                  # reachable again
+    finally:
+        _close_daemon(d)
+
+
 class FakeDaemon:
     sdir = None
     approval_wait = 600
@@ -1061,6 +1163,21 @@ def test_menu_codex_model_capture():
     assert m["kind"] == "list" and m["title"] == "Select Model and Effort" and m["cursor"] == 1
     assert len(m["options"]) == 8 and m["options"][1]["label"] == "GPT-6-Astra" and m["options"][1]["current"]
     assert m["options"][0]["desc"].startswith("Latest workhorse") and m["hint"] == "enter select · esc back"
+
+
+def test_menu_codex_upgrade_prompt_is_a_menu():
+    # Enter on this prompt runs `npm install -g @openai/codex`: it must be a menu, so that a key swap's "继续"
+    # (and auto-continue) does not answer it
+    m = A.parse_menu(["  ✨ Update available! 0.169.0 -> 0.171.0",
+                      "  Release notes: https://github.com/openai/codex/releases/latest",
+                      "",
+                      "› 1. Update now (runs `npm install -g @openai/codex`)",
+                      "  2. Skip",
+                      "  3. Skip until next version",
+                      "",
+                      "  enter continue · esc skip"])
+    assert m["kind"] == "list" and m["cursor"] == 0 and len(m["options"]) == 3
+    assert m["options"][0]["label"].startswith("Update now") and m["options"][1]["label"] == "Skip"
 
 
 def test_menu_none_without_footer_or_when_unsure():
@@ -2055,6 +2172,29 @@ def test_cold_restart_does_not_swap_live(tmp_path, monkeypatch):
     s.restart_req = None
     s.restart({"ANTHROPIC_AUTH_TOKEN": "newer"}, "k3", True, lambda e: done.append(e))
     assert killed == [] and done == [None] and (tmp_path / "key-s1").read_text() == "newer"     # live swap
+
+
+def test_codex_starts_without_the_upgrade_prompt():
+    _, s = _session("codex")
+    s.argv = ["codex"]
+    assert "check_for_update_on_startup=false" in s.launch_argv()
+
+
+def test_a_missing_program_keeps_the_conversation_id(tmp_path, monkeypatch):
+    # exit 127 is the shell saying it cannot run codex (a half-finished `npm install -g @openai/codex`), not
+    # "conversation not found": the thread id must survive so a restart can resume it
+    d, s = _session("codex")
+    s.d.sdir = None
+    again = []
+    monkeypatch.setattr(A.Session, "_respawn", lambda self, resume, done: again.append(resume))
+    s.agent_session_id, s.resumed_at, s.fd = "tid-1", A.now(), 7
+    s.on_exit(127)
+    assert s.agent_session_id == "tid-1" and again == []            # kept, and no fresh conversation started
+    assert s.status == "error" and "127" in s.detail
+    # a real "conversation not found" still falls back to a new conversation
+    s.resumed_at, s.fd = A.now(), 7
+    s.on_exit(1)
+    assert s.agent_session_id is None and again == [False]
 
 
 def test_hot_key_claude_settings_and_swap(tmp_path):

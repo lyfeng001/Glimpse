@@ -490,6 +490,15 @@
   </div>
   <div class="sh-body" id="mem-body" aria-live="polite"></div>
 </dialog>
+<dialog id="dlg-todos" class="sheet tall" aria-labelledby="dlg-todos-title">
+  <div class="sh-grab" aria-hidden="true"></div>
+  <div class="sh-head">
+    <span class="l"></span>
+    <h2 id="dlg-todos-title">待办</h2>
+    <button type="button" class="txt-btn strong r" data-close>完成</button>
+  </div>
+  <div class="sh-body" id="todos-body" aria-live="polite"></div>
+</dialog>
 <dialog id="dlg-size" class="sheet" aria-labelledby="dlg-size-title">
   <div class="sh-grab" aria-hidden="true"></div>
   <div class="sh-head">
@@ -608,6 +617,7 @@
       <button type="button" class="cell" data-spage="sched" id="nav-sched"><span class="cell-ic" style="background:#FF6B35" aria-hidden="true"><svg class="ic"><use href="#i-history"/></svg></span><span class="grow">定时任务<div class="sub" id="nav-sched-sub"></div></span><svg class="ic chev" aria-hidden="true"><use href="#i-chev"/></svg></button>
       <button type="button" class="cell" data-spage="ext" id="nav-ext"><span class="cell-ic" style="background:#8E5CF7" aria-hidden="true"><svg class="ic"><use href="#i-plus-sq"/></svg></span><span class="grow">扩展<div class="sub" id="nav-ext-sub"></div></span><svg class="ic chev" aria-hidden="true"><use href="#i-chev"/></svg></button>
       <button type="button" class="cell" data-spage="mem" id="nav-mem" hidden><span class="cell-ic" style="background:#8E5CF7" aria-hidden="true"><svg class="ic"><use href="#i-sparkle"/></svg></span><span class="grow">记忆<div class="sub" id="nav-mem-sub"></div></span><svg class="ic chev" aria-hidden="true"><use href="#i-chev"/></svg></button>
+      <button type="button" class="cell" data-spage="skills" id="nav-skills"><span class="cell-ic" style="background:#0A6EBD" aria-hidden="true"><svg class="ic"><use href="#i-slash"/></svg></span><span class="grow">技能库<div class="sub" id="nav-skills-sub"></div></span><svg class="ic chev" aria-hidden="true"><use href="#i-chev"/></svg></button>
     </div>
     <div class="group" style="margin-top:var(--s4)">
       <button type="button" class="cell" data-spage="keys2"><span class="cell-ic" style="background:#E5A50A" aria-hidden="true"><svg class="ic"><use href="#i-key"/></svg></span><span class="grow">Key<div class="sub" id="nav-keys2-sub"></div></span><svg class="ic chev" aria-hidden="true"><use href="#i-chev"/></svg></button>
@@ -695,6 +705,10 @@
   <div class="spage" data-page="mem" data-title="记忆" hidden>
     <div class="group" id="set-mem"></div>
     <p class="g-f" id="set-mem-f">同一个项目的所有 Claude Code / Codex 会话共享一份长期记忆（AMem）：助手会读取之前的结论，并把确认过的结论存下来。超过存储上限时，会先清理最旧的工具输出。</p>
+  </div>
+  <div class="spage" data-page="skills" data-title="技能库" hidden>
+    <div class="group" id="set-skills"></div>
+    <p class="g-f">技能是一段文字，点击后可以直接注入到某个会话里作为提示词。全局技能在所有会话里可用；会话技能只绑定一个特定会话。技能不会自动加载，只在你主动点击时注入。</p>
   </div>
   <div class="spage" data-page="keys2" data-title="Key" hidden>
     <div class="g-h">自动均衡</div>

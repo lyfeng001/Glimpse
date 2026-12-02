@@ -30,6 +30,33 @@ def hub_mod(tmp_path, monkeypatch):
     return C, server
 
 
+@pytest.fixture()
+def gemini_mod(hub_mod, monkeypatch):
+    """hub_mod + a gemini key profile and a started proxy the tests can reach."""
+    C, server = hub_mod
+    cfg = C.load()
+    cfg["keys"]["profiles"].append({"name": "gk", "value": "AQ.testkey", "kind": "gemini"})
+    C.save(cfg)
+    import gemini_proxy as GP
+    import importlib
+    importlib.reload(GP)
+    h = server.Hub(cfg)
+
+    class _Px:
+        def __init__(self):
+            self.port = 18999
+            self.base_url = "http://127.0.0.1:18999"
+            self.started = []
+
+        async def start(self):
+            self.started.append(True)
+
+        async def stop(self):
+            self.started and self.started.clear()
+    h.gemini_proxies["gk"] = _Px()
+    return C, server, GP, h
+
+
 def test_config_defaults_and_key_env(hub_mod):
     C, _ = hub_mod
     cfg = C.load()
@@ -1426,6 +1453,26 @@ def test_manual_key_change_restarts_a_failed_session(hub_mod):
     assert m.calls[-1]["cold"] is False and m.calls[-1]["env"] is None
 
 
+def test_no_continue_while_something_is_on_screen(hub_mod, monkeypatch):
+    """After a key swap the hub types "继续". With a picker or codex's upgrade prompt on screen that Enter
+    would answer the prompt instead (the upgrade one runs `npm install -g @openai/codex`): type nothing."""
+    import asyncio
+    C, server = hub_mod
+    h = server.Hub(C.load())
+    m = _M()
+    m.sessions["s1"].update(status="idle", menu={"kind": "list", "title": "Update available!",
+                                                 "options": [{"i": 0, "label": "Update now"}], "cursor": 0})
+
+    async def no_sleep(t):
+        pass
+    monkeypatch.setattr(server.asyncio, "sleep", no_sleep)
+    asyncio.run(h.continue_after_swap(m, "s1", False))
+    assert m.writes == []                                   # waited, then gave up instead of typing
+    m.sessions["s1"]["menu"] = None                         # prompt answered / gone: continue as before
+    asyncio.run(h.continue_after_swap(m, "s1", False))
+    assert m.writes == [{"op": "text", "sid": "s1", "text": "继续"}]
+
+
 def test_balance_swaps_key_on_no_balance(hub_mod, monkeypatch):
     import asyncio
     C, server = hub_mod
@@ -1671,3 +1718,216 @@ def test_schedule_loop_runs_catches_up_and_waits(hub_mod):
         await hub.sched_op(p, "sched_remove", {"id": tid})
         assert hub.sched_tasks() == [] and tid not in hub.sched_runs
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Gemini key tests
+# ---------------------------------------------------------------------------
+
+def test_gemini_env_for_returns_base_url(hub_mod, tmp_path):
+    """env_for("claude", gemini_key) returns ANTHROPIC_BASE_URL pointing at the proxy."""
+    C, server = hub_mod
+    cfg = C.load()
+    cfg["keys"]["profiles"].append({"name": "gk", "value": "AQ.test", "kind": "gemini"})
+    h = server.Hub(cfg)
+
+    class _FakePx:
+        port = 19001
+        base_url = "http://127.0.0.1:19001"
+        async def start(self): pass
+        async def stop(self): pass
+    h.gemini_proxies["gk"] = _FakePx()
+    env = h.env_for("claude", "gk")
+    assert env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1")
+    assert "ANTHROPIC_API_KEY" in env
+
+
+def test_gemini_env_for_blocks_codex(hub_mod):
+    """A Gemini key cannot be used for a codex session."""
+    C, server = hub_mod
+    cfg = C.load()
+    cfg["keys"]["profiles"].append({"name": "gk", "value": "AQ.test", "kind": "gemini"})
+    h = server.Hub(cfg)
+
+    import pytest as _pytest
+    with _pytest.raises(ValueError, match="[Gg]emini"):
+        h.env_for("codex", "gk")
+
+
+def test_gemini_key_not_swappable_with_non_gemini(hub_mod):
+    """restart() must refuse to swap a Gemini session to a non-Gemini key and vice-versa."""
+    import asyncio, pytest as _pt
+    C, server = hub_mod
+    cfg = C.load()
+    cfg["keys"]["profiles"].append({"name": "gk", "value": "AQ.test", "kind": "gemini"})
+    h = server.Hub(cfg)
+
+    class _FakePx:
+        port = 19002
+        base_url = "http://127.0.0.1:19002"
+        async def start(self): pass
+        async def stop(self): pass
+    h.gemini_proxies["gk"] = _FakePx()
+
+    class _M:
+        id = "M1"
+        sessions = {"s1": {"sid": "s1", "kind": "claude", "key": "gk", "status": "idle"}}
+        async def call(self, obj, timeout=20):
+            return {"t": "restarted", "hot": False}
+
+    class _P:
+        def send(self, obj): pass
+
+    async def run():
+        with _pt.raises(ValueError, match="[Gg]emini"):
+            await h.restart(_P(), _M(), {"sid": "s1", "key": "k1"})
+    asyncio.run(run())
+
+
+def test_gemini_usage_windows(tmp_path):
+    """read_gemini_usage() aggregates token counts into 5h and 7d windows."""
+    import sys, os, importlib
+    sys.path.insert(0, str(tmp_path.parent.parent / "hub"))  # ensure hub on path
+    import gemini_proxy as GP
+    importlib.reload(GP)
+    import time
+    now = time.time()
+    sdir = str(tmp_path)
+    path = os.path.join(sdir, "gemini_usage_gk.jsonl")
+    # 3 entries in 5h window, 2 more older than 5h but within 7d
+    with open(path, "w") as f:
+        for i in range(3):
+            f.write('{"ts":%f,"model":"gemini-4-neon","in":100,"out":50}\n' % (now - i * 1000))
+        for i in range(2):
+            f.write('{"ts":%f,"model":"gemini-4-neon","in":200,"out":100}\n' % (now - 20000 - i * 1000))
+    u = GP.read_gemini_usage(sdir, "gk")
+    w5 = next((w for w in u["windows"] if w["window_sec"] == 18000), None)
+    w7 = next((w for w in u["windows"] if w["window_sec"] == 604800), None)
+    assert w5 and w5["used"] == 3 * 150        # 3 entries × (100+50)
+    assert w7 and w7["used"] == 3 * 150 + 2 * 300  # all 5 entries
+    assert u["gemini"] is True
+    # rate-limited entry
+    with open(path, "a") as f:
+        f.write('{"ts":%f,"model":"gemini-4-neon","rate_limited":true}\n' % (now - 10))
+    u2 = GP.read_gemini_usage(sdir, "gk")
+    w5b = next(w for w in u2["windows"] if w["window_sec"] == 18000)
+    assert w5b["rate_limited"] is True
+
+
+# ---------------------------------------------------------------------------
+# Todos tests
+# ---------------------------------------------------------------------------
+
+def test_todos_add_update_toggle(hub_mod, tmp_path):
+    C, server = hub_mod
+    h = server.Hub(C.load())
+    assert h.todos == []
+
+    class _P:
+        def __init__(self): self.sent = []
+        def send(self, o): self.sent.append(o)
+    p = _P()
+
+    import asyncio
+    async def run():
+        await h.todos_op(p, "todos_add", {"title": "完成实验", "session": "s1"})
+        await h.todos_op(p, "todos_add", {"title": "写报告"})
+    asyncio.run(run())
+    assert len(h.todos) == 2
+    t0 = h.todos[0]
+    assert t0["title"] == "完成实验" and t0["session"] == "s1" and t0["done"] is False
+    # persisted to disk
+    import json as _j
+    saved = _j.load(open(h.todos_path))
+    assert len(saved["todos"]) == 2
+
+    async def run2():
+        await h.todos_op(p, "todos_toggle_done", {"id": t0["id"]})
+    asyncio.run(run2())
+    done_item = [x for x in h.todos if x["id"] == t0["id"]][0]
+    assert done_item["done"] is True and done_item["done_at"] is not None
+    # duration in view
+    v = h.todos_view()
+    dv = [x for x in v if x["id"] == t0["id"]][0]
+    assert dv["duration"] >= 0
+
+    async def run3():
+        await h.todos_op(p, "todos_toggle_done", {"id": t0["id"]})
+        await h.todos_op(p, "todos_remove", {"id": t0["id"]})
+    asyncio.run(run3())
+    assert len(h.todos) == 1
+
+
+def test_todos_check_rejects_empty_title():
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "hub"))
+    import todos as TD
+    import pytest as _pt
+    with _pt.raises(ValueError):
+        TD.check({"title": "  "})
+    ok = TD.check({"title": " x "})
+    assert ok["title"] == "x" and ok["done"] is False and ok["id"]
+
+
+# ---------------------------------------------------------------------------
+# Skills tests
+# ---------------------------------------------------------------------------
+
+def test_skills_add_get_inject(hub_mod, tmp_path):
+    C, server = hub_mod
+    h = server.Hub(C.load())
+    assert h.skills == []
+
+    class _P:
+        def __init__(self): self.sent = []
+        def send(self, o): self.sent.append(o)
+    p = _P()
+
+    class _M:
+        id = "M1"
+        sessions = {"s1": {"sid": "s1", "kind": "claude", "status": "idle"}}
+        writes = []
+        def write(self, o):
+            self.writes.append(o)
+
+    h.machines["M1"] = _M()
+
+    import asyncio
+    async def run():
+        await h.skills_op(p, "skill_add", {"name": "实验规范", "content": "请按规范记录",
+                                          "scope": "global", "visible_to": ["claude"]})
+    asyncio.run(run())
+    assert len(h.skills) == 1
+    sk = h.skills[0]
+    assert sk["name"] == "实验规范" and sk["id"].startswith("sk_")
+
+    # view has no content
+    v = h.skills_view()
+    assert "content" not in v[0]
+
+    async def run2():
+        await h.skills_op(p, "skill_get", {"id": sk["id"]})
+    asyncio.run(run2())
+    got = p.sent[-1]
+    assert got["t"] == "skill" and got["skill"]["content"] == "请按规范记录"
+
+    async def run3():
+        await h.skills_op(p, "skill_inject", {"id": sk["id"], "m": "M1", "sid": "s1"})
+    asyncio.run(run3())
+    assert h.machines["M1"].writes[-1] == {"op": "text", "sid": "s1", "text": "请按规范记录"}
+
+    async def run4():
+        await h.skills_op(p, "skill_remove", {"id": sk["id"]})
+    asyncio.run(run4())
+    assert h.skills == []
+
+
+def test_skills_check_scope_needs_session():
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "hub"))
+    import skills as SK
+    import pytest as _pt
+    with _pt.raises(ValueError):
+        SK.check({"name": "n", "scope": "session"})      # missing session id
+    ok = SK.check({"name": "n", "scope": "session", "session": "abc", "content": "x"})
+    assert ok["session"] == "abc"

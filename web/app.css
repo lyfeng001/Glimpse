@@ -224,10 +224,11 @@ code, pre, kbd { font-family: var(--mono); }
 .td-row-wrap.editing + .td-row-wrap .td-row { border-top:none; }
 .td-row { display:flex; align-items:flex-start; gap:14px; padding:15px var(--s4); min-height:54px; }
 .td-row:active { background:var(--fill-press); }
-.td-check { width:24px; height:24px; border-radius:50%; border:2px solid var(--c-border); background:none; flex:none; cursor:pointer; display:flex; align-items:center; justify-content:center; margin-top:1px; transition:background .2s, border-color .2s, transform .1s; }
+.td-check { width:24px; height:24px; border:none; background:none; flex:none; cursor:pointer; display:flex; align-items:center; justify-content:center; margin-top:1px; padding:0; -webkit-appearance:none; appearance:none; transition:transform .1s; }
 .td-check:active { transform: scale(.9); }
-.td-check.done { background:var(--c-ok); border-color:var(--c-ok); color:#fff; }
-.td-check .ic { width:14px; height:14px; }
+.td-circle { width:22px; height:22px; border-radius:50%; outline-style:solid; outline-width:2px; outline-color:var(--c-border); outline-offset:-1px; background:transparent; display:flex; align-items:center; justify-content:center; transition:background .2s, outline-color .2s; flex:none; }
+.td-check.done .td-circle { background:var(--c-ok); outline-color:var(--c-ok); color:#fff; }
+.td-check .ic { width:13px; height:13px; }
 .td-body { flex:1; min-width:0; cursor:pointer; }
 .td-title { font-size:16px; line-height:1.4; word-break:break-word; }
 .td-title.done { text-decoration:line-through; color:var(--text-3); }

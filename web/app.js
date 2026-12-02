@@ -439,7 +439,7 @@ function netinfoSoon(mc) {
   if (send({ op: 'netinfo', m: mc.id })) NETI.asked[mc.id] = t;
 }
 const WIDGET_BY_ID = Object.fromEntries(WIDGETS.map((w) => [w.id, w]));
-const DEFAULT_WIDGETS = ['controls', 'net', 'tokens', 'context', 'machines', 'keys', 'memory', 'netinfo'];
+const DEFAULT_WIDGETS = ['controls', 'net', 'tokens', 'context', 'machines', 'keys', 'memory', 'netinfo', 'todos', 'skills'];
 function widgetPrefs() {
   // {order:[id...], on:{id:bool}}
   let p = null; try { p = JSON.parse(LS.getItem('glimpse.widgets') || 'null'); } catch (_) { p = null; }
@@ -4049,9 +4049,9 @@ function renderTodos(autoNew) {
     ) : '';
     return '<div class="td-row-wrap' + (editing ? ' editing' : '') + '">' +
       '<div class="td-row">' +
-        '<button type="button" class="td-check' + (t.done ? ' done' : '') + '" data-todo-toggle="' + esc(t.id) + '" aria-label="' + T('完成') + '">' +
+        '<button type="button" class="td-check' + (t.done ? ' done' : '') + '" data-todo-toggle="' + esc(t.id) + '" aria-label="' + T('完成') + '"><span class="td-circle">' +
           (t.done ? ic('check') : '') +
-        '</button>' +
+        '</span></button>' +
         '<div class="td-body" data-todo-edit="' + esc(t.id) + '">' +
           '<div class="td-title' + (t.done ? ' done' : '') + '">' + esc(t.title) + '</div>' +
           ((dur || t.session) ? '<div class="td-meta">' + (dur ? '<span class="td-dur">' + ic('history', 'xs') + esc(dur) + '</span>' : '') + sessBtn + '</div>' : '') +

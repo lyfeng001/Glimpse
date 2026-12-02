@@ -211,10 +211,30 @@ code, pre, kbd { font-family: var(--mono); }
 .w-row-tap.stack { flex-direction: column; align-items: stretch; gap: 1px; }
 .w-row-tap.stack .w-sub { padding-left: 28px; }
 .widget[data-w="keys"], .widget[data-w="memory"] { width: 236px; }
-/* todos widget */
-.todo-circle { display:inline-block; width:16px; height:16px; border-radius:50%; border:2px solid var(--c-border); flex-shrink:0; }
-.todo-done { background:none; border:none; padding:0; margin-right:6px; cursor:pointer; color:var(--c-ok); display:flex; align-items:center; }
-.todo-title { font-size:15px; }
+/* todos redesign */
+.td-tabs { display:flex; border-bottom:.5px solid var(--line-2); margin-bottom:var(--s1); }
+.td-tab { flex:1; padding:10px 0; font-size:13.5px; font-weight:500; color:var(--text-2); background:none; border:none; border-bottom:2.5px solid transparent; cursor:pointer; transition:color .15s; }
+.td-tab.on { color:var(--accent); border-bottom-color:var(--accent); }
+.td-list { background:var(--surface); border-radius:var(--r-md); margin:var(--s3) var(--s4) 0; overflow:hidden; }
+.td-row-wrap + .td-row-wrap .td-row { border-top:.5px solid var(--line-2); }
+.td-row { display:flex; align-items:flex-start; gap:12px; padding:13px var(--s4); }
+.td-check { width:24px; height:24px; border-radius:50%; border:2px solid var(--c-border); background:none; flex:none; cursor:pointer; display:flex; align-items:center; justify-content:center; margin-top:1px; transition:background .2s, border-color .2s; }
+.td-check.done { background:var(--c-ok); border-color:var(--c-ok); color:#fff; }
+.td-check .ic { width:14px; height:14px; }
+.td-body { flex:1; min-width:0; padding-top:2px; cursor:pointer; }
+.td-title { font-size:16px; line-height:1.35; word-break:break-word; }
+.td-title.done { text-decoration:line-through; opacity:.5; }
+.td-meta { display:flex; align-items:center; gap:6px; margin-top:4px; flex-wrap:wrap; }
+.td-dur { font-size:12px; color:var(--text-3); }
+.td-sess { font-size:12px; color:var(--accent); background:var(--fill); padding:2px 7px; border-radius:4px; border:none; cursor:pointer; }
+.td-more { width:32px; height:36px; border-radius:8px; background:none; border:none; cursor:pointer; color:var(--text-3); display:flex; align-items:center; justify-content:center; flex:none; font-size:20px; padding-bottom:4px; }
+.td-more:active { background:var(--fill-press); }
+.td-edit { background:var(--fill); margin:0 var(--s4) var(--s3); padding:var(--s3) var(--s4); border-radius:0 0 var(--r-md) var(--r-md); border-top:.5px solid var(--line-2); display:flex; flex-direction:column; gap:var(--s3); }
+.td-edit-title { background:var(--surface) !important; border:none; border-radius:var(--r-sm); padding:9px 11px; font-size:15px; color:var(--text); width:100%; }
+.td-add { padding:var(--s3) var(--s4) 0; }
+.td-add input { width:100%; background:var(--fill); border:none; border-radius:var(--r-md); padding:13px var(--s4); font-size:16px; color:var(--text); }
+.td-add input::placeholder { color:var(--text-3); }
+.td-sess-link { font-size:13px; color:var(--accent); background:none; border:none; padding:0; cursor:pointer; }
 /* a list in a widget taller than the tile: four rows show, the rest scrolls (vertical swipes stay in it) */
 .w-scroll { max-height: 95px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; padding-right: 2px;
   -webkit-overflow-scrolling: touch; }

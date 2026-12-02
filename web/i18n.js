@@ -792,7 +792,16 @@ const EN = {
 "本周用量": "This week",
 "5小时窗口": "5 h window",
 "5 小时": "5h window",
-"本周": "7d window"
+"本周": "7d window",
+"+ 新建待办…": "+ New todo…",
+"编辑": "Edit",
+"保存": "Save",
+"显示": "Show",
+"无": "none",
+"关联会话": "Session",
+"+ 关联当前会话": "+ Link to this session",
+"还没有已完成的待办": "No completed todos yet",
+"会话": "Session"
 };
 const EN_TITLES = {"设置": "Settings", "机器": "Machines", "记忆": "Memory", "插件": "Widgets", "快捷键": "Keys", "通知": "Notifications", "外观": "Appearance", "账号与设备": "Account and devices"};
 function langPref() { const v = window.localStorage.getItem('glimpse.lang'); return v === 'zh' || v === 'en' ? v : 'auto'; }

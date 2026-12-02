@@ -3906,67 +3906,140 @@ function openMemory(m) {
 }
 
 // ---- todos sheet -----------------------------------------------------------
-const TODOS = { filterDone: false, editId: null };
+const TODOS = { tab: 'open', editId: null };   // tab: 'open' | 'done'
 function openTodos(id, startNew) {
-  TODOS.editId = id || null;
+  if (id) TODOS.editId = id;
   renderTodos(startNew);
   openSheet($('#dlg-todos'));
 }
 function todoDur(secs) {
-  if (!secs || secs < 60) return '';
-  if (secs < 3600) return Math.floor(secs / 60) + T('分');
+  if (!secs || secs < 3600) return '';
   if (secs < 86400) return Math.floor(secs / 3600) + T('小时');
   return Math.floor(secs / 86400) + T('天');
 }
+function sessName(sid) {
+  if (!sid) return '';
+  const s = S.machines.flatMap((mc) => mc.sessions || []).find((x) => x.sid === sid);
+  return (s && s.name) ? s.name.replace(/^claude · |^codex · /, '') : sid;
+}
 function renderTodos(autoNew) {
   const all = S.todos || [];
-  const show = TODOS.filterDone ? all : all.filter((t) => !t.hidden || !t.done);
   const v = S.view;
   const curSid = v ? v.sid : null;
-  const curMid = v ? v.m : null;
-  let rows = show.map((t) => {
-    const dur = todoDur(t.duration);
-    // find session name for linked todos
-    let sessLabel = '';
-    if (t.session) {
-      const sc = S.machines.flatMap((mc) => mc.sessions || []).find((x) => x.sid === t.session);
-      sessLabel = '<span class="tag" style="cursor:pointer" data-open-sess="' + esc(t.session) + '">' + esc(sc ? sc.name : t.session) + '</span>';
-    }
-    return '<div class="cell todo-row" data-id="' + esc(t.id) + '">' +
-      '<button type="button" class="todo-done" data-todo-toggle="' + esc(t.id) + '" aria-label="' + T('完成') + '">' +
-        (t.done ? ic('check') : '<span class="todo-circle"></span>') + '</button>' +
-      '<span class="grow todo-title" style="text-decoration:' + (t.done ? 'line-through' : 'none') + ';opacity:' + (t.done ? '.5' : '1') + '">' + esc(t.title) +
-        (sessLabel ? ' ' + sessLabel : '') + '</span>' +
-      (dur ? '<span class="sub">' + esc(dur) + '</span>' : '') +
-      '<button type="button" class="ghost" data-todo-del="' + esc(t.id) + '" aria-label="' + T('删除') + '">' + ic('x') + '</button>' +
-    '</div>';
-  }).join('');
-  if (!show.length) rows = '<div class="empty">' + T('暂无待办') + '</div>';
-  const addForm = '<div class="g-h">' + T('新建待办') + '</div>' +
-    '<div class="group"><div class="cell stack">' +
-      '<input id="todo-new-title" class="text-input" placeholder="' + T('标题') + '" maxlength="300">' +
-      (curSid ? '<label class="cell-row" style="padding:0"><input type="checkbox" id="todo-new-link" checked> <span>' + T('关联当前会话 ') + esc(curSid) + '</span></label>' : '') +
-      '<button type="button" class="btn" id="btn-todo-add">' + T('添加') + '</button>' +
-    '</div></div>';
-  const viewToggle = '<button type="button" class="ghost" id="btn-todo-filter" style="font-size:13px">' +
-    (TODOS.filterDone ? T('只看未完成') : T('显示隐藏')) + '</button>';
+  const tab = TODOS.tab;
+  const list = tab === 'open' ? all.filter((t) => !t.done && !t.hidden)
+                               : all.filter((t) => t.done);
   const host = $('#todos-body');
-  setHTML(host, addForm + '<div class="g-h" style="display:flex;align-items:center"><span class="grow">' + T('待办列表') + '</span>' + viewToggle + '</div><div class="group">' + rows + '</div>');
-  if (autoNew) setTimeout(() => $('#todo-new-title') && $('#todo-new-title').focus(), 50);
-  const addBtn = $('#btn-todo-add');
-  if (addBtn) addBtn.onclick = () => {
-    const title = ($('#todo-new-title').value || '').trim();
-    if (!title) return;
-    const linked = curSid && $('#todo-new-link') && $('#todo-new-link').checked;
-    send({ op: 'todos_add', title, session: linked ? curSid : null });
-    $('#todo-new-title').value = '';
+
+  const rowHtml = (t) => {
+    const dur = todoDur(t.duration);
+    const editing = TODOS.editId === t.id;
+    const sessBtn = t.session
+      ? '<button type="button" class="td-sess" data-open-sess="' + esc(t.session) + '">' + esc(sessName(t.session)) + '</button>'
+      : '';
+    const editPanel = editing ? (
+      '<div class="td-edit">' +
+        '<input class="td-edit-title" value="' + esc(t.title) + '" data-edit-id="' + esc(t.id) + '" maxlength="300">' +
+        '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+          '<span style="font-size:13px;color:var(--text-2)">' + T('关联会话') + ':</span>' +
+          (t.session
+            ? '<button type="button" class="td-sess-link" data-unlink="' + esc(t.id) + '">' + esc(sessName(t.session)) + ' ×</button>'
+            : (curSid ? '<button type="button" class="td-sess-link" data-link-sess="' + esc(t.id) + '">' + T('+ 关联当前会话') + '</button>' : '<span class="sub">' + T('无') + '</span>')) +
+        '</div>' +
+        '<div style="display:flex;gap:8px">' +
+          '<button type="button" class="btn sm" data-save-id="' + esc(t.id) + '">' + T('保存') + '</button>' +
+          '<button type="button" class="btn sm ghost" data-todo-hide="' + esc(t.id) + '">' + (t.hidden ? T('显示') : T('隐藏')) + '</button>' +
+          '<button type="button" class="btn sm danger" data-todo-del="' + esc(t.id) + '" style="margin-left:auto">' + T('删除') + '</button>' +
+        '</div>' +
+      '</div>'
+    ) : '';
+    return '<div class="td-row-wrap">' +
+      '<div class="td-row">' +
+        '<button type="button" class="td-check' + (t.done ? ' done' : '') + '" data-todo-toggle="' + esc(t.id) + '">' +
+          (t.done ? ic('check') : '') +
+        '</button>' +
+        '<div class="td-body" data-todo-edit="' + esc(t.id) + '">' +
+          '<div class="td-title' + (t.done ? ' done' : '') + '">' + esc(t.title) + '</div>' +
+          ((dur || t.session) ? '<div class="td-meta">' + (dur ? '<span class="td-dur">' + esc(dur) + '</span>' : '') + sessBtn + '</div>' : '') +
+        '</div>' +
+        '<button type="button" class="td-more" data-todo-edit="' + esc(t.id) + '" aria-label="' + T('编辑') + '">···</button>' +
+      '</div>' +
+      editPanel +
+    '</div>';
   };
-  const fBtn = $('#btn-todo-filter');
-  if (fBtn) fBtn.onclick = () => { TODOS.filterDone = !TODOS.filterDone; renderTodos(); };
-  // wire up toggle + delete + session jump inside the sheet (not in home/session delegated handler)
-  for (const b of $$('[data-todo-toggle]', host)) b.onclick = () => { send({ op: 'todos_toggle_done', id: b.dataset.todoToggle }); };
+
+  const rows = list.length ? list.map(rowHtml).join('') : '<div class="empty" style="padding:24px">' + (tab === 'open' ? T('暂无待办') : T('还没有已完成的待办')) + '</div>';
+
+  const tabs = '<div class="td-tabs">' +
+    '<button type="button" class="td-tab' + (tab === 'open' ? ' on' : '') + '" data-todo-tab="open">' + T('待办') + ' ' + all.filter((t) => !t.done && !t.hidden).length + '</button>' +
+    '<button type="button" class="td-tab' + (tab === 'done' ? ' on' : '') + '" data-todo-tab="done">' + T('已完成') + ' ' + all.filter((t) => t.done).length + '</button>' +
+  '</div>';
+
+  const addBar = tab === 'open' ? (
+    '<div class="td-add">' +
+      '<input id="todo-new-input" placeholder="' + T('+ 新建待办…') + '" maxlength="300" enterkeyhint="done">' +
+    '</div>'
+  ) : '';
+
+  setHTML(host, tabs + addBar + '<div class="td-list">' + rows + '</div>');
+
+  // tab switch
+  for (const b of $$('[data-todo-tab]', host)) b.onclick = () => { TODOS.tab = b.dataset.todoTab; TODOS.editId = null; renderTodos(); };
+
+  // add on Enter
+  const inp = $('#todo-new-input');
+  if (inp) {
+    if (autoNew) setTimeout(() => inp.focus(), 50);
+    inp.onkeydown = (e) => {
+      if (e.key !== 'Enter') return;
+      const title = inp.value.trim(); if (!title) return;
+      send({ op: 'todos_add', title, session: curSid || null });
+      inp.value = '';
+    };
+  }
+
+  // toggle done
+  for (const b of $$('[data-todo-toggle]', host)) b.onclick = (e) => { e.stopPropagation(); send({ op: 'todos_toggle_done', id: b.dataset.todoToggle }); };
+
+  // expand/collapse edit panel
+  for (const b of $$('[data-todo-edit]', host)) b.onclick = () => {
+    TODOS.editId = TODOS.editId === b.dataset.todoEdit ? null : b.dataset.todoEdit;
+    renderTodos();
+  };
+
+  // session jump (tag inside edit)
+  for (const b of $$('[data-open-sess]', host)) b.onclick = (e) => {
+    e.stopPropagation();
+    const sid = b.dataset.openSess;
+    const mc = S.machines.find((m) => (m.sessions || []).some((x) => x.sid === sid));
+    if (mc) { closeSheet($('#dlg-todos')); openSession(mc.id, sid); }
+  };
+
+  // save edit
+  for (const b of $$('[data-save-id]', host)) b.onclick = () => {
+    const tid = b.dataset.saveId;
+    const inp2 = host.querySelector('[data-edit-id="' + CSS.escape(tid) + '"]');
+    const title = (inp2 && inp2.value.trim()) || '';
+    if (!title) return;
+    send({ op: 'todos_update', id: tid, title });
+    TODOS.editId = null;
+  };
+
+  // link current session
+  for (const b of $$('[data-link-sess]', host)) b.onclick = () => {
+    if (curSid) send({ op: 'todos_update', id: b.dataset.linkSess, session: curSid });
+  };
+
+  // unlink session
+  for (const b of $$('[data-unlink]', host)) b.onclick = () => {
+    send({ op: 'todos_update', id: b.dataset.unlink, session: null });
+  };
+
+  // hide/show
+  for (const b of $$('[data-todo-hide]', host)) b.onclick = () => { send({ op: 'todos_toggle_hidden', id: b.dataset.todoHide }); };
+
+  // delete
   for (const b of $$('[data-todo-del]', host)) b.onclick = () => { send({ op: 'todos_remove', id: b.dataset.todoDel }); };
-  for (const b of $$('[data-open-sess]', host)) b.onclick = () => { closeSheet($('#dlg-todos')); const sid = b.dataset.openSess; const mc = S.machines.find((m) => (m.sessions || []).some((x) => x.sid === sid)); if (mc) openSession(mc.id, sid); };
 }
 
 const KIND_NAMES = { message: T('对话'), tool_call: T('工具调用'), tool_result: T('工具输出'), document: T('文档'), memory: T('记忆') };

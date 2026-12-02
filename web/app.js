@@ -4123,23 +4123,40 @@ function renderTodos(autoNew) {
     if (!title) return;
     send({ op: 'todos_update', id: tid, title });
     TODOS.editId = null;
+    renderTodos();   // optimistic: close panel immediately, state broadcast will re-render
   };
 
   // link current session
   for (const b of $$('[data-link-sess]', host)) b.onclick = () => {
-    if (curSid) send({ op: 'todos_update', id: b.dataset.linkSess, session: curSid });
+    if (curSid) {
+      send({ op: 'todos_update', id: b.dataset.linkSess, session: curSid });
+      TODOS.editId = null;
+      renderTodos();
+    }
   };
 
   // unlink session
   for (const b of $$('[data-unlink]', host)) b.onclick = () => {
     send({ op: 'todos_update', id: b.dataset.unlink, session: null });
+    TODOS.editId = null;
+    renderTodos();
   };
 
-  // hide/show
-  for (const b of $$('[data-todo-hide]', host)) b.onclick = () => { send({ op: 'todos_toggle_hidden', id: b.dataset.todoHide }); };
+  // hide/show — close panel too
+  for (const b of $$('[data-todo-hide]', host)) b.onclick = () => {
+    send({ op: 'todos_toggle_hidden', id: b.dataset.todoHide });
+    TODOS.editId = null;
+    renderTodos();
+  };
 
-  // delete
-  for (const b of $$('[data-todo-del]', host)) b.onclick = () => { send({ op: 'todos_remove', id: b.dataset.todoDel }); };
+  // delete — close panel immediately
+  for (const b of $$('[data-todo-del]', host)) b.onclick = () => {
+    if (confirm(T('确认删除？'))) {
+      send({ op: 'todos_remove', id: b.dataset.todoDel });
+      TODOS.editId = null;
+      renderTodos();
+    }
+  };
 }
 
 const KIND_NAMES = { message: T('对话'), tool_call: T('工具调用'), tool_result: T('工具输出'), document: T('文档'), memory: T('记忆') };

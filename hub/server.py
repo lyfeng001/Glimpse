@@ -839,8 +839,13 @@ class Hub:
 
     async def switch_key(self, m, sid, kind, name, cold=False):
         """Give the session another key. True = swapped live, False = restarted + resumed, None = failed.
-        cold: always restart (after a key that failed)."""
+        cold: always restart (after a key that failed). Gemini keys cannot be swapped with non-Gemini keys."""
         old = (m.sessions.get(sid) or {}).get("key")
+        old_prof = C.profile(self.cfg, old or "") or {}
+        new_prof = C.profile(self.cfg, name or "") or {}
+        # block automatic balancer from swapping gemini ↔ non-gemini
+        if old_prof.get("kind") != new_prof.get("kind") and (old_prof.get("kind") == "gemini" or new_prof.get("kind") == "gemini"):
+            return None
         try:
             r = await m.call({"op": "restart", "sid": sid, "env": self.env_for(kind, name), "key": name, "resume": True,
                               "cold": cold}, timeout=30)
@@ -1629,25 +1634,26 @@ class Hub:
         self.state_dirty.set()
 
     async def create(self, p, m, msg):
-        kind = msg.get("kind") if msg.get("kind") in ("claude", "codex", "shell") else "claude"
-        preset = self.preset(m, kind)
-        base = list(preset.get("argv") or ([] if kind == "shell" else [kind]))
-        argv = build_argv(kind, base, msg)
+        kind = msg.get("kind") if msg.get("kind") in ("claude", "gemini", "codex", "shell") else "claude"
+        run_kind = "claude" if kind == "gemini" else kind   # gemini runs as claude + proxy
+        preset = self.preset(m, run_kind)
+        base = list(preset.get("argv") or ([] if run_kind == "shell" else [run_kind]))
+        argv = build_argv(run_kind, base, msg)
         resume_id = msg.get("resume_id")
-        if resume_id is not None and (kind == "shell" or not isinstance(resume_id, str) or not RESUME_RE.match(resume_id)):
+        if resume_id is not None and (run_kind == "shell" or not isinstance(resume_id, str) or not RESUME_RE.match(resume_id)):
             raise ValueError(tr("无效的会话 id"))
         wf = None
-        if msg.get("workflow") and kind != "shell":
+        if msg.get("workflow") and run_kind != "shell":
             # the project first (layout, git, vault page): the session gets the vault tools when it spawns
             wf = await self.workflow_setup(m, msg.get("cwd") or m.cfg.get("default_cwd") or "", bool(msg.get("publish")))
         key = msg.get("key") or preset.get("key")
-        if kind != "shell" and not msg.get("key") and KB.mode_of(self.cfg) == "least_used":
+        if run_kind != "shell" and not msg.get("key") and KB.mode_of(self.cfg) == "least_used":
             key = self.best_key() or key       # "默认" = let the balancer choose
-        env = self.env_for(kind, key) if key else None
-        r = await m.call({"op": "create", "kind": kind, "cwd": msg.get("cwd") or m.cfg.get("default_cwd"),
+        env = self.env_for(run_kind, key) if key else None
+        r = await m.call({"op": "create", "kind": run_kind, "cwd": msg.get("cwd") or m.cfg.get("default_cwd"),
                           "name": msg.get("name") or None, "args": argv or None, "env": env,
                           "key": key if env else None, "cols": msg.get("cols") or 80, "rows": msg.get("rows") or 30,
-                          "resume_id": resume_id or None, "init_cmds": init_cmds(kind, msg)})
+                          "resume_id": resume_id or None, "init_cmds": init_cmds(run_kind, msg)})
         if r.get("t") == "created":
             out = {"t": "created", "m": m.id, "s": r["s"]}
             if r.get("existing"):

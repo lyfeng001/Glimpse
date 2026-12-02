@@ -83,7 +83,7 @@ function pushHist(arr, v, n) { arr.push(v); if (arr.length > (n || 30)) arr.shif
 function setHTML(el, html) { if (el._h !== html) { el._h = html; el.innerHTML = html; } }
 function announce(t) { const l = $('#sr-live'); l.textContent = ''; setTimeout(() => { l.textContent = t; }, 30); }
 const STATUS = { starting: T('启动中'), running: T('运行中'), waiting: T('等待回复'), idle: T('空闲'), exited: T('已退出'), error: T('出错') };
-const KIND = { claude: 'Claude', codex: 'Codex', shell: 'Shell' };
+const KIND = { claude: 'Claude', gemini: 'Gemini', codex: 'Codex', shell: 'Shell' };
 const KEYS = {
   esc: '\x1b', ctrlc: '\x03', tab: '\t', stab: '\x1b[Z', up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D',
   enter: '\r', 1: '1', 2: '2', 3: '3', y: 'y', n: 'n',
@@ -2759,17 +2759,48 @@ function fillNew() {
 function fillNewDeps() {
   const mc = S.byId[$('#new-machine').value]; const kind = newKind();
   const ai = kind !== 'shell';
-  $('#new-key-row').hidden = !ai || !S.keys.length;
+  const geminiKeys = S.keys.filter((k) => k.kind === 'gemini');
+  const normalKeys = S.keys.filter((k) => k.kind !== 'gemini');
+  // gemini kind requires a gemini key; other ai kinds require any key
+  if (kind === 'gemini') {
+    $('#new-key-row').hidden = !geminiKeys.length;
+  } else {
+    $('#new-key-row').hidden = !ai || !S.keys.length;
+  }
   // project workflow: only where the vault is (the hub's computer, vault-linker configured), for Claude / Codex
   const wf = ai && !!(mc && mc.vault);
   $('#new-wf-row').hidden = !wf;
   if (!wf) $('#new-wf').checked = false;
   $('#new-wf-pub-row').hidden = !wf || !$('#new-wf').checked;
   const def = mc && mc.presets && mc.presets[kind] && mc.presets[kind].key;
-  // a Gemini key speaks Anthropic protocol through the local proxy: codex sessions cannot use it
-  const usableKeys = S.keys.filter((k) => kind === 'claude' || k.kind !== 'gemini');
-  $('#new-key').innerHTML = '<option value="">' + (kbState().mode === 'least_used' ? T('自动（用量最低的 Key）') : T('默认') + (def ? T('（') + esc(def) + T('）') : '')) + '</option>' +
-    usableKeys.map((k) => '<option value="' + esc(k.name) + '">' + esc(k.name) + (k.kind === 'gemini' ? ' · Gemini' : '') + (keyUsageText(k) ? '  ·  ' + esc(keyUsageText(k)) : '') + '</option>').join('');
+  let keyOpts;
+  if (kind === 'gemini') {
+    // Gemini kind: only gemini keys, first one selected by default (no auto-balance option)
+    keyOpts = geminiKeys.map((k) => '<option value="' + esc(k.name) + '">' + esc(k.name) + (keyUsageText(k) ? '  ·  ' + esc(keyUsageText(k)) : '') + '</option>').join('');
+    if (!keyOpts) keyOpts = '<option value="">' + T('（无 Gemini Key）') + '</option>';
+  } else {
+    const autoLabel = kbState().mode === 'least_used' ? T('自动（用量最低的 Key）') : T('默认') + (def ? T('（') + esc(def) + T('）') : '');
+    keyOpts = '<option value="">' + autoLabel + '</option>';
+    // claude / codex / shell: normal keys only (no gemini)
+    keyOpts += normalKeys.map((k) => '<option value="' + esc(k.name) + '">' + esc(k.name) + (keyUsageText(k) ? '  ·  ' + esc(keyUsageText(k)) : '') + '</option>').join('');
+  }
+  $('#new-key').innerHTML = keyOpts;
+  // banner for gemini kind
+  let gBanner = $('#new-gemini-note');
+  if (!gBanner) {
+    const row = $('#new-key-row');
+    if (row) {
+      gBanner = document.createElement('p');
+      gBanner.id = 'new-gemini-note';
+      gBanner.className = 'g-f';
+      gBanner.style.cssText = 'margin:4px var(--s4) 0;color:var(--accent);font-size:12.5px';
+      row.after(gBanner);
+    }
+  }
+  if (gBanner) {
+    gBanner.hidden = kind !== 'gemini';
+    if (kind === 'gemini') gBanner.textContent = T('Gemini 会话通过本地代理启动，不能与其他 Key 互换');
+  }
   const rec = mc ? recentDirs(mc.id) : [];
   const cwd = $('#new-cwd');
   if (!cwd.dataset.touched) cwd.value = rec[0] || (mc && mc.default_cwd) || '~';
@@ -2777,6 +2808,10 @@ function fillNewDeps() {
   for (const b of $$('#new-recent .rchip')) b.onclick = () => { cwd.value = b.dataset.dir; cwd.dataset.touched = '1'; };
   fillAdv(kind);
 }
+// refresh gemini note when key selection changes
+$('#new-key').addEventListener('change', () => {
+  if ($('#new-key-row') && !$('#new-key-row').hidden) fillNewDeps();
+});
 // state.options = {claude:{models,efforts,modes}, codex:{models,efforts,approvals,sandboxes}} (hub defaults / config.json)
 function opts(kind) {
   const o = (S.options && S.options[kind]) || {};
@@ -2803,8 +2838,7 @@ function onModels(r, err) {
   modelsChanged();
 }
 function modelsChanged() {
-  if ($('#dlg-new').open && newKind() !== 'shell') fillAdv(newKind());
-  if ($('#dlg-ctl').open) renderCtl();
+  if ($('#dlg-new').open && newKind() !== 'shell') fillAdv(newKind());  if ($('#dlg-ctl').open) renderCtl();
 }
 function sortEfforts(list) {
   const out = Array.from(new Set(list || []));
@@ -2834,9 +2868,31 @@ function optList(vals, desc, keep, def) {
     esc(withDesc(v, desc)) + '</option>').join('');
 }
 function fillAdv(kind) {
-  const ai = kind === 'claude' || kind === 'codex';
+  const ai = kind === 'claude' || kind === 'codex' || kind === 'gemini';
   $('#new-adv').hidden = !ai; if (!ai) return;
   const m = $('#new-machine').value;
+  // Gemini kind: show Gemini-specific models and efforts
+  if (kind === 'gemini') {
+    const GEMINI_MODELS = [
+      { id: 'claude-opus-5-5',   label: 'gemini-4-hydrogen  (Opus 5.5 → Hydrogen)' },
+      { id: 'claude-sonnet-5-5', label: 'gemini-4-neon  (Sonnet 5.5 → Neon)' },
+      { id: 'claude-haiku-5-5',  label: 'gemini-3-flash  (Haiku 5.5 → Flash)' },
+    ];
+    const GEMINI_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+    const sel = $('#new-model-sel'); const keep = sel.value;
+    sel.innerHTML = ('<option value="">' + T('默认（gemini-4-neon）') + '</option>') +
+      GEMINI_MODELS.map((x) => '<option value="' + esc(x.id) + '">' + esc(x.label) + '</option>').join('');
+    sel.value = keep && GEMINI_MODELS.some((x) => x.id === keep) ? keep : '';
+    sel.disabled = false;
+    $('#new-model-spin').hidden = true;
+    $('#new-model-row').hidden = true;
+    $('#new-model-desc').hidden = true;
+    $('#new-effort').innerHTML = optList(GEMINI_EFFORTS, {}, $('#new-effort').value);
+    $('#new-pmode-row').hidden = true;
+    $('#new-approval-row').hidden = true;
+    $('#new-sandbox-row').hidden = true;
+    return;
+  }
   fetchModels(m, kind);
   const cat = catalog(m, kind);
   // model: fetched list (label · id), "Other model id" reveals the free-text field
@@ -2919,20 +2975,20 @@ $('#new-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const m = $('#new-machine').value; const mc = S.byId[m];
   if (!mc || !mc.online) { $('#new-err').textContent = T('请选择一台在线的机器'); return; }
-  const kind = newKind(); const cwd = $('#new-cwd').value.trim();
+  const fKind = newKind(); const kind = fKind === 'gemini' ? 'claude' : fKind; const cwd = $('#new-cwd').value.trim();
   if (!cwd) { $('#new-err').textContent = T('请填写工作目录'); $('#new-cwd').focus(); return; }
-  LS.setItem('glimpse.newMachine', m); LS.setItem('glimpse.newKind', kind); pushRecent(m, cwd);
+  LS.setItem('glimpse.newMachine', m); LS.setItem('glimpse.newKind', fKind); pushRecent(m, cwd);
   const d = phoneDims();
   $('#new-err').textContent = ''; newBusy(true);
   const msg = { op: 'create', m, kind, cwd, name: $('#new-name').value.trim(), extra: splitArgs($('#new-args').value.trim()),
-    key: kind !== 'shell' ? ($('#new-key').value || null) : null, cols: d.cols, rows: d.rows };
+    key: fKind !== 'shell' ? ($('#new-key').value || null) : null, cols: d.cols, rows: d.rows };
   // advanced: the hub turns these into --model/--effort/--permission-mode (claude) or -m/-c/-a/-s (codex)
-  if (kind !== 'shell') {
+  if (fKind !== 'shell') {
     const ms = $('#new-model-sel').value;
     const model = ms === '__other' ? $('#new-model').value.trim() : ms; const effort = $('#new-effort').value;
     if (model) msg.model = model;
     if (effort) msg.effort = effort;
-    if (kind === 'claude' && $('#new-pmode').value) msg.mode = $('#new-pmode').value;
+    if (fKind === 'claude' && $('#new-pmode').value) msg.mode = $('#new-pmode').value;
     if (kind === 'codex' && $('#new-approval').value) msg.approval = $('#new-approval').value;
     if (kind === 'codex' && $('#new-sandbox').value) msg.sandbox = $('#new-sandbox').value;
     if (!$('#new-wf-row').hidden && $('#new-wf').checked) {
@@ -3814,33 +3870,66 @@ function renderSettingsSkills() {
   const v = S.view;
   const curSid = v ? v.sid : null;
   const curMid = v ? v.m : null;
-  const addRow = '<div class="g-h">' + T('新建技能') + '</div><div class="group"><div class="cell stack">' +
-    '<input id="sk-new-name" class="text-input" placeholder="' + T('名称') + '" maxlength="80">' +
-    '<textarea id="sk-new-content" class="text-input" placeholder="' + T('内容（注入到会话的文字）') + '" rows="4" maxlength="20000"></textarea>' +
-    '<div class="cell-row" style="gap:12px;padding:0">' +
-      '<label><input type="radio" name="sk-new-scope" value="global" checked> ' + T('全局') + '</label>' +
-      '<label><input type="radio" name="sk-new-scope" value="session"> ' + T('会话') + '</label>' +
-    '</div>' +
-    '<button type="button" class="btn" id="btn-sk-add">' + T('添加') + '</button>' +
-  '</div></div>';
-  const listRows = all.length ? all.map((s) => {
-    const injectBtn = (curSid && curMid && (s.visible_to || []).includes(session(curMid, curSid) ? session(curMid, curSid).kind : 'claude'))
-      ? '<button type="button" class="ghost btn-inject-skill" data-act="skill-inject" data-id="' + esc(s.id) + '" data-m="' + esc(curMid) + '" data-sid="' + esc(curSid) + '">' + T('注入') + '</button>'
-      : '';
-    return '<div class="cell"><span class="grow"><b>' + esc(s.name) + '</b><div class="sub">' +
-      esc(s.scope === 'global' ? T('全局') : (T('会话 ') + (s.session || ''))) + ' · ' + (s.visible_to || []).join('/') + '</div></span>' +
-      injectBtn +
-      '<button type="button" class="ghost" data-sk-view="' + esc(s.id) + '">' + ic('chev') + '</button>' +
-    '</div>' +
-    '<div class="sk-detail" id="sk-' + esc(s.id) + '" hidden>' +
-      '<div class="cell" style="flex-direction:column;align-items:flex-start"><pre class="sh-err" style="white-space:pre-wrap;font-size:13px;overflow:auto;max-height:200px">' + esc(s._content || '') + '</pre>' +
-      '<div class="cell-row" style="padding:0;gap:8px">' +
-        '<button type="button" class="ghost" data-sk-load="' + esc(s.id) + '">' + T('加载内容') + '</button>' +
-        '<button type="button" class="ghost" style="color:var(--c-err)" data-sk-del="' + esc(s.id) + '">' + T('删除') + '</button>' +
-      '</div></div>' +
+  const curSession = curSid && curMid ? session(curMid, curSid) : null;
+
+  // --- add form ---
+  const addForm =
+    '<div class="sk-new">' +
+      '<div class="lbl">' + T('名称') + '</div>' +
+      '<input id="sk-new-name" class="text-input" placeholder="' + T('例：代码审查规范') + '" maxlength="80">' +
+      '<div class="lbl">' + T('内容') + '</div>' +
+      '<textarea id="sk-new-content" class="text-input" placeholder="' + T('注入到会话的提示词文字…') + '" rows="5" maxlength="20000"></textarea>' +
+      '<div class="sk-scope-row">' +
+        '<label><input type="radio" name="sk-new-scope" value="global" checked> ' + T('全局') + '</label>' +
+        '<label><input type="radio" name="sk-new-scope" value="session"> ' + T('当前会话') + '</label>' +
+      '</div>' +
+      '<button type="button" class="btn primary block" id="btn-sk-add">' + ic('plus') + T('添加技能') + '</button>' +
     '</div>';
-  }).join('') : '<div class="cell sub">' + T('暂无技能') + '</div>';
-  setHTML($('#set-skills'), addRow + '<div class="g-h">' + T('已有技能') + '</div><div class="group">' + listRows + '</div>');
+
+  // --- skill cards ---
+  let cards = '';
+  if (!all.length) {
+    cards = '<div class="sk-empty">' + T('暂无技能，添加第一个吧') + '</div>';
+  } else {
+    cards = all.map((s) => {
+      const scopeBadge = s.scope === 'global'
+        ? '<span class="sk-badge">' + T('全局') + '</span>'
+        : '<span class="sk-badge sess">' + T('会话') + '</span>';
+      const visBadge = (s.visible_to || []).map((x) => '<span class="sk-badge">' + esc(x) + '</span>').join('');
+      const preview = s._content ? s._content.replace(/\n/g, ' ').slice(0, 80) + (s._content.length > 80 ? '…' : '') : T('点击查看内容');
+      const contentArea = s._content !== undefined
+        ? '<div class="sk-content">' + esc(s._content) + '</div>'
+        : '<button type="button" class="btn sm ghost" data-sk-load="' + esc(s.id) + '">' + ic('refresh') + T('加载内容') + '</button>';
+      const injectBtn = curSession
+        ? '<button type="button" class="btn sm primary" data-act="skill-inject" data-id="' + esc(s.id) + '" data-m="' + esc(curMid) + '" data-sid="' + esc(curSid) + '">' + ic('send') + T('注入') + '</button>'
+        : '';
+      return '<div class="sk-card">' +
+        '<div class="sk-card-head" data-sk-view="' + esc(s.id) + '">' +
+          '<div style="flex:1;min-width:0">' +
+            '<div class="sk-name">' + esc(s.name) + '</div>' +
+            '<div class="sk-meta">' + scopeBadge + visBadge + '</div>' +
+            '<div class="sk-preview">' + esc(preview) + '</div>' +
+          '</div>' +
+          ic('down') +
+        '</div>' +
+        '<div class="sk-body" id="sk-' + esc(s.id) + '" hidden>' +
+          contentArea +
+          '<div class="sk-acts">' +
+            injectBtn +
+            '<button type="button" class="btn sm danger" data-sk-del="' + esc(s.id) + '">' + ic('trash') + T('删除') + '</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+  }
+
+  setHTML($('#set-skills'),
+    '<div class="g-h">' + T('新建技能') + '</div>' +
+    '<div style="padding:0 var(--s4) var(--s4)">' + addForm + '</div>' +
+    '<div class="g-h">' + T('已有技能') + ' <span class="sub" style="font-weight:400">' + (all.length ? '(' + all.length + ')' : '') + '</span></div>' +
+    '<div style="padding:0 var(--s4) var(--s4)">' + cards + '</div>'
+  );
+
   const addBtn = $('#btn-sk-add');
   if (addBtn) addBtn.onclick = () => {
     const name = ($('#sk-new-name').value || '').trim();
@@ -3850,22 +3939,27 @@ function renderSettingsSkills() {
     send({ op: 'skill_add', name, content, scope, session: scope === 'session' ? curSid : null });
     $('#sk-new-name').value = ''; $('#sk-new-content').value = '';
   };
+
   for (const b of $$('[data-sk-view]', $('#set-skills'))) {
     b.onclick = () => {
-      const sid = b.dataset.skView; const detail = $('#sk-' + sid);
+      const id = b.dataset.skView; const detail = $('#sk-' + id);
       if (!detail) return;
       const wasHidden = detail.hidden; detail.hidden = !wasHidden;
+      const chevron = b.querySelector('.ic:last-child');
+      if (chevron) chevron.style.transform = wasHidden ? 'rotate(180deg)' : '';
       if (!wasHidden) return;
-      // load content if not yet fetched
-      const sk = (S.skills || []).find((x) => x.id === sid);
+      const sk = (S.skills || []).find((x) => x.id === id);
       if (sk && sk._content !== undefined) return;
-      const idx = (S.skills || []).findIndex((x) => x.id === sid);
-      if (idx < 0) return;
-      send({ op: 'skill_get', id: sid });
+      send({ op: 'skill_get', id });
     };
   }
-  for (const b of $$('[data-sk-del]', $('#set-skills'))) b.onclick = () => { if (confirm(T('确认删除？'))) send({ op: 'skill_remove', id: b.dataset.skDel }); };
-  for (const b of $$('[data-sk-load]', $('#set-skills'))) b.onclick = () => send({ op: 'skill_get', id: b.dataset.skLoad });
+
+  for (const b of $$('[data-sk-del]', $('#set-skills'))) {
+    b.onclick = () => { if (confirm(T('确认删除？'))) send({ op: 'skill_remove', id: b.dataset.skDel }); };
+  }
+  for (const b of $$('[data-sk-load]', $('#set-skills'))) {
+    b.onclick = () => send({ op: 'skill_get', id: b.dataset.skLoad });
+  }
 }
 function memMeter(ov) {
   if (!ov.budget) return '';

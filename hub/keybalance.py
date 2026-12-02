@@ -107,10 +107,12 @@ def mode_of(cfg):
 
 
 def pool(cfg):
-    """Key names that take part in balancing (in config order)."""
+    """Key names that take part in balancing (in config order). Gemini keys are excluded: they use a different
+    protocol path (local proxy) and cannot be swapped with non-Gemini keys."""
     keys = cfg.get("keys") or {}
     ex = set(((keys.get("balance") or {}).get("exclude")) or [])
-    return [p["name"] for p in keys.get("profiles") or [] if p.get("name") and p.get("value") and p["name"] not in ex]
+    return [p["name"] for p in keys.get("profiles") or []
+            if p.get("name") and p.get("value") and p["name"] not in ex and p.get("kind") != "gemini"]
 
 
 def live_exhausted(exhausted, usage, now=None):

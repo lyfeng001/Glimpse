@@ -4042,7 +4042,7 @@ function renderTodos(autoNew) {
         '</div>' +
         '<div class="td-edit-acts">' +
           '<button type="button" class="btn sm primary" data-save-id="' + esc(t.id) + '">' + T('保存') + '</button>' +
-          '<button type="button" class="btn sm ghost" data-todo-hide="' + esc(t.id) + '">' + (t.hidden ? T('显示') : T('归档')) + '</button>' +
+          '<button type="button" class="btn sm ghost" data-todo-hide="' + esc(t.id) + '" style="color:var(--text-2)">' + (t.hidden ? T('显示') : T('归档')) + '</button>' +
           '<button type="button" class="btn sm danger" data-todo-del="' + esc(t.id) + '">' + ic('trash') + '</button>' +
         '</div>' +
       '</div>'

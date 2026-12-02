@@ -239,7 +239,7 @@ code, pre, kbd { font-family: var(--mono); }
 .td-more { width:36px; height:36px; border-radius:8px; background:none; border:none; cursor:pointer; color:var(--text-3); display:flex; align-items:center; justify-content:center; flex:none; margin-top:-4px; }
 .td-more:active { background:var(--fill-press); color:var(--text); }
 .td-more .ic { width:18px; height:18px; }
-.td-edit { background:color-mix(in srgb, var(--accent) 4%, var(--bg)); border-top:.5px solid color-mix(in srgb, var(--accent) 20%, transparent); border-bottom:.5px solid var(--line-2); padding:12px var(--s4) var(--s3); display:flex; flex-direction:column; gap:10px; }
+.td-edit { background:var(--fill); border-top:.5px solid var(--line-2); border-bottom:.5px solid var(--line-2); padding:12px var(--s4) var(--s3); display:flex; flex-direction:column; gap:10px; }
 .td-edit-title { width:100%; background:var(--surface) !important; border:.5px solid var(--line-1) !important; border-radius:var(--r-sm); padding:9px 12px; font-size:15px; color:var(--text); outline:none; }
 .td-edit-title:focus { border-color:var(--accent) !important; }
 .td-edit-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }

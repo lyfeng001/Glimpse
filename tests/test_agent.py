@@ -208,6 +208,7 @@ def test_daemon_binds_its_socket_again_when_the_path_is_gone(tmp_path, sock_dir)
 
 class FakeDaemon:
     sdir = None
+    sock_name = "@glimpse-test"
     approval_wait = 600
 
     def __init__(self):
@@ -1617,7 +1618,7 @@ def test_extension_session_args(tmp_path):
     assert args.count("--mcp-config") == 1 and args.count("--append-system-prompt") == 1
     servers = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]
     launcher = os.path.join(os.path.realpath(str(ext)), "vault-linker")
-    assert set(servers) == {"amem", "vault"} and servers["vault"]["command"] == launcher
+    assert set(servers) == {"amem", "vault", "skills"} and servers["vault"]["command"] == launcher
     assert servers["vault"]["args"] == ["--vault", str(vault), "mcp", "--project", "proj", "--who", s.sid]
     prompt = args[args.index("--append-system-prompt") + 1]
     assert "AMem" in prompt and "vault project proj: exp_new" in prompt
@@ -1636,9 +1637,9 @@ def test_extension_session_args(tmp_path):
     del X.items["vault-linker"].man["mcp"]["timeout"]
     s.memory_project = None                                       # the extension alone
     args = A.extension_args(s, mem, X)
-    assert set(json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]) == {"vault"}
-    s.ext = {}                                                    # neither: nothing added
-    assert A.extension_args(s, mem, X) == []
+    assert set(json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]) == {"vault", "skills"}
+    s.ext = {}                                                    # neither: skills alone remain
+    assert A.extension_args(s, mem, X)[0] == "--mcp-config"        # the skill server is always there
     _, sh = _session("shell")
     sh.cwd = str(proj)
     X.attach(sh)

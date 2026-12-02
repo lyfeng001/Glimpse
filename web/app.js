@@ -378,10 +378,10 @@ const WIDGETS = [
     render(ctx) {
       const all = S.todos || [];
       const mine = (t) => !t.hidden && !t.done;
-      const fmtDur = (s) => (s >= 86400 ? Math.floor(s / 86400) + T('天') : s >= 3600 ? Math.floor(s / 3600) + T('小时') : s >= 60 ? Math.floor(s / 60) + T('分') : s + T('秒'));
-      const row = (t) => '<button type="button" class="w-tap" data-act="todos" data-id="' + esc(t.id) + '" style="text-align:left">' +
-        '<span class="w-row"><span class="grow" style="text-decoration:' + (t.done ? 'line-through' : 'none') + '">' + esc(t.title) + '</span>' +
-        '<span class="sub">' + fmtDur(t.duration || 0) + '</span></span></button>';
+      const fmtDur = (d) => (!d || d < 3600 ? '' : d >= 86400 ? Math.floor(d / 86400) + T('天') : Math.floor(d / 3600) + T('小时'));
+      const row = (t) => '<button type="button" class="w-tap" data-act="todos" style="text-align:left">' +
+        '<span class="w-row"><span class="grow" style="text-decoration:' + (t.done ? 'line-through' : 'none') + ';opacity:' + (t.done ? '.5' : '1') + '">' + esc(t.title) + '</span>' +
+        (fmtDur(t.duration) ? '<span class="sub">' + fmtDur(t.duration) + '</span>' : '') + '</span></button>';
       if (ctx.scope === 'session') {
         const s = ctx.s;
         const list = all.filter((t) => t.session === s.sid && !t.hidden);
@@ -398,6 +398,23 @@ const WIDGETS = [
       return wHead(this) + open.slice(0, 5).map(row).join('') +
         (doneRecent.length ? '<div class="w-sub" style="margin-top:4px">' + T('已完成') + ' · ' + all.filter((t) => t.done).length + '</div>' + doneRecent.map(row).join('') : '') +
         (open.length > 5 ? '<div class="w-sub">+' + (open.length - 5) + T(' 条') + '</div>' : '');
+    },
+  },
+  {
+    // Skills: inject a saved snippet into the session with one tap (session scope only)
+    id: 'skills', title: T('技能库'), icon: 'sparkle', scope: 'session',
+    render(ctx) {
+      const s = ctx.s; if (!s) return null;
+      const usable = (S.skills || []).filter((k) => (k.scope !== 'session' || k.session === s.sid) &&
+        (!k.visible_to || !k.visible_to.length || k.visible_to.includes(s.kind)));
+      if (!usable.length) return null;
+      const v = S.view;
+      const row = (k) => '<button type="button" class="w-tap" data-act="skill-inject" data-id="' + esc(k.id) +
+        '" data-m="' + esc(v ? v.m : '') + '" data-sid="' + esc(s.sid) + '" style="text-align:left">' +
+        '<span class="w-row"><span class="grow">' + esc(k.name) +
+        (k.scope === 'session' ? ' <span class="sub">' + T('会话') + '</span>' : '') + '</span></span></button>';
+      return wHead(this) + usable.slice(0, 5).map(row).join('') +
+        (usable.length > 5 ? '<div class="w-sub">+' + (usable.length - 5) + T(' 条') + '</div>' : '');
     },
   },
   {
@@ -3895,35 +3912,46 @@ function openTodos(id, startNew) {
   renderTodos(startNew);
   openSheet($('#dlg-todos'));
 }
+function todoDur(secs) {
+  if (!secs || secs < 60) return '';
+  if (secs < 3600) return Math.floor(secs / 60) + T('分');
+  if (secs < 86400) return Math.floor(secs / 3600) + T('小时');
+  return Math.floor(secs / 86400) + T('天');
+}
 function renderTodos(autoNew) {
   const all = S.todos || [];
-  const show = TODOS.filterDone ? all : all.filter((t) => !t.done || !t.hidden);
+  const show = TODOS.filterDone ? all : all.filter((t) => !t.hidden || !t.done);
   const v = S.view;
   const curSid = v ? v.sid : null;
   const curMid = v ? v.m : null;
   let rows = show.map((t) => {
-    const dur = t.duration >= 86400 ? Math.floor(t.duration / 86400) + T('天') :
-                t.duration >= 3600 ? Math.floor(t.duration / 3600) + T('小时') :
-                t.duration >= 60 ? Math.floor(t.duration / 60) + T('分') : '';
+    const dur = todoDur(t.duration);
+    // find session name for linked todos
+    let sessLabel = '';
+    if (t.session) {
+      const sc = S.machines.flatMap((mc) => mc.sessions || []).find((x) => x.sid === t.session);
+      sessLabel = '<span class="tag" style="cursor:pointer" data-open-sess="' + esc(t.session) + '">' + esc(sc ? sc.name : t.session) + '</span>';
+    }
     return '<div class="cell todo-row" data-id="' + esc(t.id) + '">' +
-      '<button type="button" class="todo-done" data-act="todos-toggle" data-id="' + esc(t.id) + '" aria-label="' + T('完成') + '">' +
+      '<button type="button" class="todo-done" data-todo-toggle="' + esc(t.id) + '" aria-label="' + T('完成') + '">' +
         (t.done ? ic('check') : '<span class="todo-circle"></span>') + '</button>' +
       '<span class="grow todo-title" style="text-decoration:' + (t.done ? 'line-through' : 'none') + ';opacity:' + (t.done ? '.5' : '1') + '">' + esc(t.title) +
-        (t.session ? ' <span class="tag">' + esc(t.session) + '</span>' : '') + '</span>' +
+        (sessLabel ? ' ' + sessLabel : '') + '</span>' +
       (dur ? '<span class="sub">' + esc(dur) + '</span>' : '') +
-      '<button type="button" class="ghost" data-act="todos-del" data-id="' + esc(t.id) + '" aria-label="' + T('删除') + '">' + ic('x') + '</button>' +
+      '<button type="button" class="ghost" data-todo-del="' + esc(t.id) + '" aria-label="' + T('删除') + '">' + ic('x') + '</button>' +
     '</div>';
   }).join('');
   if (!show.length) rows = '<div class="empty">' + T('暂无待办') + '</div>';
   const addForm = '<div class="g-h">' + T('新建待办') + '</div>' +
     '<div class="group"><div class="cell stack">' +
       '<input id="todo-new-title" class="text-input" placeholder="' + T('标题') + '" maxlength="300">' +
-      (curSid ? '<label class="cell-row" style="padding:0"><input type="checkbox" id="todo-new-link"> <span>' + T('关联当前会话 ') + esc(curSid) + '</span></label>' : '') +
+      (curSid ? '<label class="cell-row" style="padding:0"><input type="checkbox" id="todo-new-link" checked> <span>' + T('关联当前会话 ') + esc(curSid) + '</span></label>' : '') +
       '<button type="button" class="btn" id="btn-todo-add">' + T('添加') + '</button>' +
     '</div></div>';
   const viewToggle = '<button type="button" class="ghost" id="btn-todo-filter" style="font-size:13px">' +
-    (TODOS.filterDone ? T('显示全部') : T('显示已完成')) + '</button>';
-  setHTML($('#todos-body'), addForm + '<div class="g-h" style="display:flex;align-items:center"><span class="grow">' + T('待办列表') + '</span>' + viewToggle + '</div><div class="group">' + rows + '</div>');
+    (TODOS.filterDone ? T('只看未完成') : T('显示隐藏')) + '</button>';
+  const host = $('#todos-body');
+  setHTML(host, addForm + '<div class="g-h" style="display:flex;align-items:center"><span class="grow">' + T('待办列表') + '</span>' + viewToggle + '</div><div class="group">' + rows + '</div>');
   if (autoNew) setTimeout(() => $('#todo-new-title') && $('#todo-new-title').focus(), 50);
   const addBtn = $('#btn-todo-add');
   if (addBtn) addBtn.onclick = () => {
@@ -3935,10 +3963,12 @@ function renderTodos(autoNew) {
   };
   const fBtn = $('#btn-todo-filter');
   if (fBtn) fBtn.onclick = () => { TODOS.filterDone = !TODOS.filterDone; renderTodos(); };
+  // wire up toggle + delete + session jump inside the sheet (not in home/session delegated handler)
+  for (const b of $$('[data-todo-toggle]', host)) b.onclick = () => { send({ op: 'todos_toggle_done', id: b.dataset.todoToggle }); };
+  for (const b of $$('[data-todo-del]', host)) b.onclick = () => { send({ op: 'todos_remove', id: b.dataset.todoDel }); };
+  for (const b of $$('[data-open-sess]', host)) b.onclick = () => { closeSheet($('#dlg-todos')); const sid = b.dataset.openSess; const mc = S.machines.find((m) => (m.sessions || []).some((x) => x.sid === sid)); if (mc) openSession(mc.id, sid); };
 }
 
-// refresh todos sheet when state arrives
-const _todoOrigOnMsg = window._todoOnMsg; // no-op guard
 const KIND_NAMES = { message: T('对话'), tool_call: T('工具调用'), tool_result: T('工具输出'), document: T('文档'), memory: T('记忆') };
 function renderMemory() {
   const body = $('#mem-body'); const mc = S.byId[MEM.m];

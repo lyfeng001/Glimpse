@@ -2751,13 +2751,29 @@ class Extensions:
         self.d.background(work)
 
 
+def skill_server_entry(s):
+    """MCP server entry for the built-in skill library (skill_save / skill_list / skill_get)."""
+    py = sys.executable or "python3"
+    return {"command": py, "args": [os.path.join(os.path.dirname(os.path.abspath(__file__)), "skill_server.py"),
+                                    "--sock", s.d.sock_name, "--sid", s.sid]}
+
+
+SKILLS_PROMPT = (
+    "You have a Glimpse skill library (MCP server `skills`). Skills are reusable prompt snippets the user can "
+    "inject into any session. When the user asks to save something as a skill (\"save as skill\", \"save as skill\", "
+    "\"make this a skill\"), call skill_save with a short name and the full text. When they ask to update an "
+    "existing one, call skill_list to find its id, then skill_save with that id. Never invent skill content on "
+    "your own: only save what the user pointed at. Skills are plain text, no placeholders.")
+
+
 def extension_args(s, memory, exts):
-    """claude / codex argv for AMem + the extensions together: one --mcp-config with every server and one
-    --append-system-prompt (claude), one developer_instructions (codex). Any may be off."""
+    """claude / codex argv for AMem + the extensions + the skill library together: one --mcp-config with every
+    server and one --append-system-prompt (claude), one developer_instructions (codex). Any may be off."""
     prompts = [x for x in [memory.prompt(s.memory_project) if getattr(s, "memory_project", None) else ""] +
-               exts.prompts(s) if x]
+               exts.prompts(s) + [SKILLS_PROMPT] if x]
     if s.kind == "claude":
         servers = dict({"amem": memory.server_entry(s.memory_project)} if getattr(s, "memory_project", None) else {},
+                       skills=skill_server_entry(s),
                        **exts.servers(s))
         out = ["--mcp-config", json.dumps({"mcpServers": servers})] if servers else []
         return out + (["--append-system-prompt", "\n\n".join(prompts)] if prompts else [])

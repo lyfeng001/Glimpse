@@ -31,20 +31,36 @@ GEMINI_OAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
 
 # Anthropic model name → Gemini model name
 MODEL_MAP = {
-    "claude-opus-5-5":                       "gemini-4-hydrogen",
-    "global.anthropic.claude-opus-5-5":      "gemini-4-hydrogen",
-    "global.anthropic.claude-opus-5-5[1m]":  "gemini-4-hydrogen",
-    "claude-sonnet-5-5":                     "gemini-4-neon",
-    "claude-haiku-5-5":                      "gemini-3-flash",
-    "claude-fable-5-1":                      "gemini-4-neon",
+    "claude-opus-5-5":                           "gemini-4-hydrogen",
+    "global.anthropic.claude-opus-5-5":          "gemini-4-hydrogen",
+    "global.anthropic.claude-opus-5-5[1m]":      "gemini-4-hydrogen",
+    "gemini-4-hydrogen":                         "gemini-4-hydrogen",
+    "gemini-4-hydrogen[1m]":                     "gemini-4-hydrogen",
+    "claude-sonnet-5-5":                         "gemini-4-neon",
+    "global.anthropic.claude-sonnet-5-5":        "gemini-4-neon",
+    "global.anthropic.claude-sonnet-5-5[1m]":    "gemini-4-neon",
+    "gemini-4-neon":                             "gemini-4-neon",
+    "gemini-4-neon[1m]":                         "gemini-4-neon",
+    "claude-haiku-5-5":                          "gemini-3-flash",
+    "global.anthropic.claude-haiku-5-5":         "gemini-3-flash",
+    "gemini-3-flash":                            "gemini-3-flash",
+    "gemini-3-flash[1m]":                        "gemini-3-flash",
+    "claude-fable-5-1":                          "gemini-4-neon",
 }
 DEFAULT_GEMINI_MODEL = "gemini-4-neon"
 
-USAGE_MAX_LINES = 50_000   # rotate once the jsonl exceeds this many lines
-
 
 def _gemini_model(anthropic_model: str) -> str:
-    return MODEL_MAP.get(anthropic_model or "", DEFAULT_GEMINI_MODEL)
+    """Map any Claude/Gemini model name to a real Gemini model id.
+    Strips trailing qualifiers like [1m] before lookup so funcloud-suffixed ids work."""
+    name = (anthropic_model or "").strip()
+    # direct hit first (includes [1m] variants)
+    if name in MODEL_MAP:
+        return MODEL_MAP[name]
+    # strip trailing bracket qualifiers e.g. [1m], [32k]
+    import re as _re
+    base = _re.sub(r'\[[^\]]*\]$', '', name).strip()
+    return MODEL_MAP.get(base, DEFAULT_GEMINI_MODEL)
 
 
 def _anthropic_to_oai_messages(messages: list) -> list:

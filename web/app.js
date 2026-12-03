@@ -2871,25 +2871,28 @@ function fillAdv(kind) {
   const ai = kind === 'claude' || kind === 'codex' || kind === 'gemini';
   $('#new-adv').hidden = !ai; if (!ai) return;
   const m = $('#new-machine').value;
-  // Gemini kind: show Gemini-specific models and efforts
+  // Gemini kind: native gemini CLI models
   if (kind === 'gemini') {
     const GEMINI_MODELS = [
-      { id: 'claude-opus-5-5',   label: 'gemini-4-hydrogen  (Opus → Hydrogen)' },
-      { id: 'claude-sonnet-5-5', label: 'gemini-4-neon  (Sonnet → Neon)' },
-      { id: 'claude-haiku-5-5',  label: 'gemini-3.5-flash  (Haiku → Flash)' },
+      { id: 'auto',                    label: 'auto  (自动选择)' },
+      { id: 'gemini-4-hydrogen',       label: 'gemini-4-hydrogen  (最强)' },
+      { id: 'gemini-4-neon',           label: 'gemini-4-neon' },
+      { id: 'gemini-3.1-pro-preview',  label: 'gemini-3.1-pro-preview' },
+      { id: 'gemini-3.8-flash',        label: 'gemini-3.8-flash  (快速)' },
     ];
-    const GEMINI_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
     const sel = $('#new-model-sel'); const keep = sel.value;
-    sel.innerHTML = ('<option value="">' + T('默认（gemini-4-neon）') + '</option>') +
+    sel.innerHTML = ('<option value="">' + T('默认（auto）') + '</option>') +
       GEMINI_MODELS.map((x) => '<option value="' + esc(x.id) + '">' + esc(x.label) + '</option>').join('');
     sel.value = keep && GEMINI_MODELS.some((x) => x.id === keep) ? keep : '';
     sel.disabled = false;
     $('#new-model-spin').hidden = true;
     $('#new-model-row').hidden = true;
     $('#new-model-desc').hidden = true;
-    $('#new-effort').innerHTML = optList(GEMINI_EFFORTS, {}, $('#new-effort').value);
+    $('#new-effort').innerHTML = '';
+    $('#new-effort').closest('label') && ($('#new-effort').closest('label').hidden = true);
     $('#new-pmode-row').hidden = true;
-    $('#new-approval-row').hidden = true;
+    $('#new-approval-row').hidden = false;
+    $('#new-approval').innerHTML = optList(['default', 'auto_edit', 'yolo'], {default:T('询问确认'), auto_edit:T('自动编辑'), yolo:T('全自动')}, $('#new-approval').value);
     $('#new-sandbox-row').hidden = true;
     return;
   }

@@ -209,6 +209,16 @@ def build_argv(kind, base, msg):
             argv += ["--effort", val("effort")]
         if val("mode") and val("mode") != "default":    # "default" = keep the settings file's defaultMode
             argv += ["--permission-mode", val("mode")]
+    elif kind == "gemini":
+        if val("model"):
+            argv += ["-m", val("model")]
+        if val("effort"):
+            # gemini CLI doesn't have effort flags yet, ignore
+            pass
+        if val("approval"):
+            # map to gemini's --approval-mode
+            mode_map = {"never": "yolo", "always": "default", "on-request": "default"}
+            argv += ["--approval-mode", mode_map.get(val("approval"), "default")]
     elif kind == "codex":
         if val("model"):
             argv += ["-m", val("model")]
@@ -742,7 +752,7 @@ class Hub:
 
     def presets_view(self, m):
         out = {}
-        for kind in ("claude", "codex", "shell"):
+        for kind in ("claude", "codex", "gemini", "shell"):
             p = self.preset(m, kind)
             out[kind] = {"key": p.get("key")}
         return out
@@ -788,7 +798,7 @@ class Hub:
         """Quick check (no I/O): will balance_on_event act on this error? Same conditions as its early returns."""
         s = m.sessions.get(sid) or {}
         cur = s.get("key")
-        if ev.get("kind") != "error" or s.get("kind") not in ("claude", "codex") or not cur \
+        if ev.get("kind") != "error" or s.get("kind") not in ("claude", "codex", "gemini") or not cur \
                 or not KB.is_key_fatal("%s %s" % (ev.get("title"), ev.get("body"))):
             return False
         prev = self.hot_swapped.get((m.id, sid))
@@ -802,7 +812,7 @@ class Hub:
         the next one) and type 继续. Returns the event to show instead, or None."""
         s = m.sessions.get(sid) or {}
         cur = s.get("key")
-        if ev.get("kind") != "error" or s.get("kind") not in ("claude", "codex") or not cur \
+        if ev.get("kind") != "error" or s.get("kind") not in ("claude", "codex", "gemini") or not cur \
                 or not KB.is_key_fatal("%s %s" % (ev.get("title"), ev.get("body"))):
             return None
         prev = self.hot_swapped.pop((m.id, sid), None)
@@ -1022,13 +1032,16 @@ class Hub:
         return GP.read_gemini_usage(DATA, name)
 
     def env_for(self, kind, key_name):
-        if kind not in ("claude", "codex") or not key_name:
+        if kind not in ("claude", "codex", "gemini") or not key_name:
             return None
         p = C.profile(self.cfg, key_name)
         if not p:
             raise ValueError(tr("没有名为 %s 的 Key", key_name))
-        # Gemini key: only claude sessions; return ANTHROPIC_BASE_URL pointing to local proxy
-        if p.get("kind") == "gemini":
+        # Native gemini CLI: use GEMINI_API_KEY env var
+        if kind == "gemini" and p.get("kind") == "gemini":
+            return {"GEMINI_API_KEY": p.get("value")}
+        # Legacy gemini-via-proxy path (kept for backward compat, but not used for new sessions)
+        if p.get("kind") == "gemini-proxy":
             if kind != "claude":
                 raise ValueError(tr("Gemini Key 只能用于 Claude Code 会话"))
             proxy = self._get_gemini_proxy(key_name, p)
@@ -1644,12 +1657,10 @@ class Hub:
 
     async def create(self, p, m, msg):
         kind = msg.get("kind") if msg.get("kind") in ("claude", "gemini", "codex", "shell") else "claude"
-        run_kind = "claude" if kind == "gemini" else kind   # gemini runs as claude + proxy
+        run_kind = kind  # gemini is now a native kind, no proxy needed
         preset = self.preset(m, run_kind)
         base = list(preset.get("argv") or ([] if run_kind == "shell" else [run_kind]))
-        # For gemini sessions: strip --model entirely so Claude Code never validates a model
-        # name against the Anthropic API. The right model is selected via ANTHROPIC_DEFAULT_*
-        # env vars in the settings file (all set to claude-* aliases the proxy maps to Gemini).
+        # For gemini CLI sessions, strip --model so gemini CLI uses its default or auto-select
         create_msg = dict(msg)
         if kind == "gemini":
             create_msg.pop("model", None)
@@ -1682,7 +1693,7 @@ class Hub:
     async def models(self, p, m, msg):
         """Real model / effort / mode lists from the agent (codex asks its CLI), cached per (machine, kind)."""
         kind = msg.get("kind")
-        if kind not in ("claude", "codex"):
+        if kind not in ("claude", "codex", "gemini"):
             raise ValueError(tr("无效的类型"))
         k = (m.id, kind)
         hit = self.models_cache.get(k)

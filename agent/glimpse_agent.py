@@ -59,7 +59,7 @@ CODEX_FLAGS = ["-c", "tui.notifications=true", "-c", 'tui.notification_method="o
                # no upgrade prompt at startup: Enter on it (a key swap types "继续") runs `npm install -g
                # @openai/codex`, and a restart in the middle of that leaves no codex binary at all
                "-c", "check_for_update_on_startup=false"]
-DEFAULT_PRESETS = {"claude": {"argv": ["claude"]}, "codex": {"argv": ["codex"]}, "shell": {"argv": []}}
+DEFAULT_PRESETS = {"claude": {"argv": ["claude"]}, "codex": {"argv": ["codex"]}, "gemini": {"argv": ["gemini"]}, "shell": {"argv": []}}
 DETACH_KEY = b"\x1d"              # Ctrl-]
 # Language of what the daemon writes for people: system lines in chat, statuses, notification titles and errors.
 # The hub sends it (op "lang") after connecting and when it changes; kept across daemon restarts in sessions.json.
@@ -1415,7 +1415,7 @@ class Session:
         self.cx_answered = []
         self.hook_mode = None          # claude permission_mode reported by hooks (fallback)
         self.effort = None             # claude effort level from the transcript
-        self.screen = Screen(cols, rows) if kind in ("claude", "codex") else None
+        self.screen = Screen(cols, rows) if kind in ("claude", "codex", "gemini") else None
         self.screen_dirty = False
         self.menu_dirty = False
         self.menu_parsed = 0.0         # last parse_menu run (MENU_MAX_WAIT)
@@ -1460,7 +1460,7 @@ class Session:
                 "pending": {k: v for k, v in p.items() if k not in ("suggestions", "waiter", "match")} if p else None,
                 "pending_count": len(self.pendings),
                 "question": self.question, "agent_session_id": self.agent_session_id,
-                "can_resume": bool(self.agent_session_id) and self.kind in ("claude", "codex"),
+                "can_resume": bool(self.agent_session_id) and self.kind in ("claude", "codex", "gemini"),
                 "key": self.key, "restarts": self.restarts, "auto_continue": self.auto_continue, "ac_count": self.ac_count, "mode": self.mode(), "overrides": dict(self.overrides),
                 "memory": self.memory_project, "vault": getattr(self, "vault_project", None),
                 "hot_key": bool(self.key_file) and self.fd is not None,
@@ -1501,7 +1501,7 @@ class Session:
         """Before spawn: can this session's key be swapped live? Then write the key file and return
         (env vars to remove, extra codex argv). None: classic env / settings key (a swap restarts)."""
         self.key_file = None
-        if len(self.env) != 1 or self.kind not in ("claude", "codex"):
+        if len(self.env) != 1 or self.kind not in ("claude", "codex", "gemini"):
             return None
         var, value = next(iter(self.env.items()))
         tmpl = []
@@ -1549,7 +1549,7 @@ class Session:
         if "LANG" not in env:
             env["LANG"] = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
         argv = self.launch_argv(resume)
-        if self.first_prompt and not resume and self.kind in ("claude", "codex"):
+        if self.first_prompt and not resume and self.kind in ("claude", "codex", "gemini"):
             # the initial prompt is the program's last positional argument (claude [options] [prompt],
             # codex [OPTIONS] [PROMPT]); "--" first, so a prompt starting with "-" is not read as an option
             argv = argv + ["--", self.first_prompt]
@@ -1564,7 +1564,7 @@ class Session:
                 argv = argv[:1] + hot[1] + argv[1:]
         self.d.memory.attach(self)
         self.d.ext.attach(self)
-        if self.kind in ("claude", "codex") and argv:
+        if self.kind in ("claude", "codex", "gemini") and argv:
             argv = argv[:1] + extension_args(self, self.d.memory, self.d.ext) + argv[1:]
         if self.kind == "claude":
             argv, self.settings_file = prepare_claude_argv(argv, self.sid, self.d.sdir, None if hot else self.env,
@@ -1979,7 +1979,7 @@ class Session:
     def maybe_auto_continue(self, err):
         """Transient error + auto-continue on: type "继续" after a backoff instead of stopping.
         Returns True when a retry was scheduled (the caller then skips the error status / push)."""
-        if not self.auto_continue or self.kind not in ("claude", "codex") or self.fd is None or self.ac_pending:
+        if not self.auto_continue or self.kind not in ("claude", "codex", "gemini") or self.fd is None or self.ac_pending:
             return False
         if not is_transient_error(err):
             return False
@@ -2636,7 +2636,7 @@ class Ext:
         sc = self.man.get("sessions") or {}
         if not self.on() or not self.man.get("mcp") and not self.man.get("prompt"):
             return None
-        if s.kind not in (sc.get("kinds") or ("claude", "codex")):
+        if s.kind not in (sc.get("kinds") or ("claude", "codex", "gemini")):
             return None
         if sc.get("scope") == "project":
             link = ext_marker(s.cwd, sc.get("marker") or ())
@@ -2968,7 +2968,7 @@ class Memory:
     def attach(self, s):
         """At spawn: decide the session's memory project (None = memory off / project wires AMem itself)."""
         s.memory_project = None
-        if not self.on() or s.kind not in ("claude", "codex"):
+        if not self.on() or s.kind not in ("claude", "codex", "gemini"):
             return
         project, top = memory_project_id(s.cwd)
         project = self.roots.get(os.path.realpath(top), project)   # e.g. a vault imported from an older setup
@@ -3840,7 +3840,7 @@ class Daemon:
         rows = []
         for k in self.order:
             s = self.sessions.get(k)
-            if s and s.fd is not None and s.kind in ("claude", "codex") and s.agent_session_id:
+            if s and s.fd is not None and s.kind in ("claude", "codex", "gemini") and s.agent_session_id:
                 rows.append({"sid": s.sid, "kind": s.kind, "cwd": s.cwd, "name": s.name, "argv": list(s.argv),
                              "key": s.key, "conv": s.agent_session_id, "auto_continue": s.auto_continue,
                              "overrides": dict(s.overrides), "cols": s.cols, "rows": s.rows})
@@ -3877,7 +3877,7 @@ class Daemon:
             self.memory.configure_now(mcfg)
         for r in rows:
             try:
-                if not isinstance(r, dict) or r.get("kind") not in ("claude", "codex") or r.get("sid") in self.sessions:
+                if not isinstance(r, dict) or r.get("kind") not in ("claude", "codex", "gemini") or r.get("sid") in self.sessions:
                     continue
                 env, key = None, r.get("key")
                 if key:
@@ -3906,7 +3906,7 @@ class Daemon:
             raise RuntimeError("unknown kind %r" % kind)
         cmds = check_init_cmds(init_cmds) if kind == "claude" else []
         if resume_id is not None:
-            if kind not in ("claude", "codex") or not isinstance(resume_id, str) or not ID_RE.match(resume_id):
+            if kind not in ("claude", "codex", "gemini") or not isinstance(resume_id, str) or not ID_RE.match(resume_id):
                 raise RuntimeError(tr("无效的对话 id"))
             for o in self.sessions.values():
                 if o.agent_session_id == resume_id and o.fd is not None:
@@ -4410,7 +4410,7 @@ class Daemon:
             elif op == "ping":
                 self.send(c, {"t": "pong", "req": req})
             elif op == "history":
-                kind = m.get("kind") if m.get("kind") in ("claude", "codex") else None
+                kind = m.get("kind") if m.get("kind") in ("claude", "codex", "gemini") else None
                 owned = [o.agent_session_id for o in self.sessions.values() if o.agent_session_id and o.fd is not None]
                 self.send(c, {"t": "history", "req": req, "items": list_history(kind, m.get("limit") or 30, owned)})
             elif op == "lang":
@@ -4588,7 +4588,7 @@ class Daemon:
                 else:
                     self.send(c, {"t": "error", "req": req, "msg": "bad decision"})
             elif op == "restart":
-                if s.kind not in ("claude", "codex"):
+                if s.kind not in ("claude", "codex", "gemini"):
                     raise RuntimeError(tr("只有 Claude / Codex 会话可以更换 Key 重启"))
                 env = m.get("env")
                 if env is not None and not isinstance(env, dict):
@@ -5208,7 +5208,7 @@ def local_memory_config():
     return out
 
 
-KEY_ENV_DEFAULT = {"claude": "ANTHROPIC_AUTH_TOKEN", "codex": "OPENAI_API_KEY"}
+KEY_ENV_DEFAULT = {"claude": "ANTHROPIC_AUTH_TOKEN", "codex": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"}
 
 
 def local_launch(kind, key_name=None):
@@ -5234,8 +5234,8 @@ def local_launch(kind, key_name=None):
                 base = [str(x) for x in pre]
             break
     name = pkey if key_name is None else (None if key_name == "none" else key_name)
-    if not name or kind not in ("claude", "codex"):
-        if key_name not in (None, "none") and kind not in ("claude", "codex"):
+    if not name or kind not in ("claude", "codex", "gemini"):
+        if key_name not in (None, "none") and kind not in ("claude", "codex", "gemini"):
             raise RuntimeError("--key needs claude or codex")
         return base, None, None
     keys = cfg.get("keys") if isinstance(cfg.get("keys"), dict) else {}
@@ -5365,7 +5365,7 @@ def cmd_wrap(argv):
     """`gli wrap claude|codex ARGS...`: what the shell functions from `gli shell-init` call.
     The usual command line runs as a Glimpse session (visible on the phone) with this terminal attached;
     anything that is not an interactive session runs the real program unchanged."""
-    if not argv or argv[0] not in ("claude", "codex"):
+    if not argv or argv[0] not in ("claude", "codex", "gemini"):
         raise SystemExit("usage: gli wrap claude|codex [args...]")
     kind, args = argv[0], argv[1:]
     wrap, rid, extra = split_wrap_args(kind, args)
@@ -5427,7 +5427,7 @@ def cmd_shell_init(suggest=None):
 
 def cmd_history(argv, adopt=False):
     """List recent claude / codex conversations; adopt: pick one and continue it in a session."""
-    kind = argv[0] if argv and argv[0] in ("claude", "codex") else None
+    kind = argv[0] if argv and argv[0] in ("claude", "codex", "gemini") else None
     c = Conn(ensure_daemon())
     c.call({"op": "hello", "client": "cli"}, ("hello",))
     m = c.call({"op": "history", "req": 1, "kind": kind, "limit": 30}, ("history",))

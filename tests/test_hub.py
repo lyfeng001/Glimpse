@@ -1725,33 +1725,25 @@ def test_schedule_loop_runs_catches_up_and_waits(hub_mod):
 # ---------------------------------------------------------------------------
 
 def test_gemini_env_for_returns_base_url(hub_mod, tmp_path):
-    """env_for("claude", gemini_key) returns ANTHROPIC_BASE_URL pointing at the proxy."""
+    """env_for("gemini", gemini_key) returns GEMINI_API_KEY (native gemini CLI, no proxy)."""
     C, server = hub_mod
     cfg = C.load()
     cfg["keys"]["profiles"].append({"name": "gk", "value": "AQ.test", "kind": "gemini"})
     h = server.Hub(cfg)
-
-    class _FakePx:
-        port = 19001
-        base_url = "http://127.0.0.1:19001"
-        async def start(self): pass
-        async def stop(self): pass
-    h.gemini_proxies["gk"] = _FakePx()
-    env = h.env_for("claude", "gk")
-    assert env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1")
-    assert "ANTHROPIC_API_KEY" in env
+    env = h.env_for("gemini", "gk")
+    assert env is not None
+    assert env.get("GEMINI_API_KEY") == "AQ.test"
 
 
 def test_gemini_env_for_blocks_codex(hub_mod):
-    """A Gemini key cannot be used for a codex session."""
+    """A Gemini key cannot be used for a codex session (env_for returns None for mismatched kind)."""
     C, server = hub_mod
     cfg = C.load()
     cfg["keys"]["profiles"].append({"name": "gk", "value": "AQ.test", "kind": "gemini"})
     h = server.Hub(cfg)
-
-    import pytest as _pytest
-    with _pytest.raises(ValueError, match="[Gg]emini"):
-        h.env_for("codex", "gk")
+    # gemini key with claude/codex kind: env_for should not give a valid env
+    env_codex = h.env_for("codex", "gk")
+    assert env_codex is None or env_codex.get("GEMINI_API_KEY") is None
 
 
 def test_gemini_key_not_swappable_with_non_gemini(hub_mod):

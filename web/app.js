@@ -83,7 +83,7 @@ function pushHist(arr, v, n) { arr.push(v); if (arr.length > (n || 30)) arr.shif
 function setHTML(el, html) { if (el._h !== html) { el._h = html; el.innerHTML = html; } }
 function announce(t) { const l = $('#sr-live'); l.textContent = ''; setTimeout(() => { l.textContent = t; }, 30); }
 const STATUS = { starting: T('启动中'), running: T('运行中'), waiting: T('等待回复'), idle: T('空闲'), exited: T('已退出'), error: T('出错') };
-const KIND = { claude: 'Claude', gemini: 'Gemini', codex: 'Codex', shell: 'Shell' };
+const KIND = { claude: 'Claude', gemini: 'Antigravity', codex: 'Codex', shell: 'Shell' };
 const KEYS = {
   esc: '\x1b', ctrlc: '\x03', tab: '\t', stab: '\x1b[Z', up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D',
   enter: '\r', 1: '1', 2: '2', 3: '3', y: 'y', n: 'n',
@@ -2799,7 +2799,7 @@ function fillNewDeps() {
   }
   if (gBanner) {
     gBanner.hidden = kind !== 'gemini';
-    if (kind === 'gemini') gBanner.textContent = T('Gemini 会话通过本地代理启动，不能与其他 Key 互换');
+    if (kind === 'gemini') gBanner.textContent = T('Gemini CLI 会话，通过代理访问 Google API');
   }
   const rec = mc ? recentDirs(mc.id) : [];
   const cwd = $('#new-cwd');
@@ -2871,17 +2871,18 @@ function fillAdv(kind) {
   const ai = kind === 'claude' || kind === 'codex' || kind === 'gemini';
   $('#new-adv').hidden = !ai; if (!ai) return;
   const m = $('#new-machine').value;
-  // Gemini kind: native gemini CLI models
+  // Antigravity (agy) kind: models from `agy models`
   if (kind === 'gemini') {
     const GEMINI_MODELS = [
-      { id: 'auto',                    label: 'auto  (自动选择)' },
-      { id: 'gemini-4-hydrogen',       label: 'gemini-4-hydrogen  (最强)' },
-      { id: 'gemini-4-neon',           label: 'gemini-4-neon' },
-      { id: 'gemini-3.1-pro-preview',  label: 'gemini-3.1-pro-preview' },
-      { id: 'gemini-3.8-flash',        label: 'gemini-3.8-flash  (快速)' },
+      { id: 'gemini-4-hydrogen-high',   label: 'Gemini 4 Hydrogen (High)' },
+      { id: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)' },
+      { id: 'gemini-4-neon-high',       label: 'Gemini 4 Neon (High)' },
+      { id: 'gemini-4-neon-medium',     label: 'Gemini 4 Neon (Medium)' },
+      { id: 'gemini-4-carbon-high',     label: 'Gemini 4 Carbon (High)' },
+      { id: 'gemini-pro-orchestrator',  label: 'Orchestrator (Carbon)' },
     ];
     const sel = $('#new-model-sel'); const keep = sel.value;
-    sel.innerHTML = ('<option value="">' + T('默认（auto）') + '</option>') +
+    sel.innerHTML = ('<option value="">' + T('默认') + '</option>') +
       GEMINI_MODELS.map((x) => '<option value="' + esc(x.id) + '">' + esc(x.label) + '</option>').join('');
     sel.value = keep && GEMINI_MODELS.some((x) => x.id === keep) ? keep : '';
     sel.disabled = false;
@@ -2892,7 +2893,7 @@ function fillAdv(kind) {
     $('#new-effort').closest('label') && ($('#new-effort').closest('label').hidden = true);
     $('#new-pmode-row').hidden = true;
     $('#new-approval-row').hidden = false;
-    $('#new-approval').innerHTML = optList(['default', 'auto_edit', 'yolo'], {default:T('询问确认'), auto_edit:T('自动编辑'), yolo:T('全自动')}, $('#new-approval').value);
+    $('#new-approval').innerHTML = optList(['accept-edits', 'auto', 'plan'], {'accept-edits':T('自动编辑'), auto:T('全自动'), plan:T('只读计划')}, $('#new-approval').value);
     $('#new-sandbox-row').hidden = true;
     return;
   }
@@ -2978,7 +2979,7 @@ $('#new-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const m = $('#new-machine').value; const mc = S.byId[m];
   if (!mc || !mc.online) { $('#new-err').textContent = T('请选择一台在线的机器'); return; }
-  const fKind = newKind(); const kind = fKind === 'gemini' ? 'claude' : fKind; const cwd = $('#new-cwd').value.trim();
+  const fKind = newKind(); const kind = fKind; const cwd = $('#new-cwd').value.trim();
   if (!cwd) { $('#new-err').textContent = T('请填写工作目录'); $('#new-cwd').focus(); return; }
   LS.setItem('glimpse.newMachine', m); LS.setItem('glimpse.newKind', fKind); pushRecent(m, cwd);
   const d = phoneDims();

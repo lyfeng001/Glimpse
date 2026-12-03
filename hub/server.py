@@ -28,7 +28,6 @@ import schedule as SC  # noqa: E402
 import todos as TD  # noqa: E402
 import skills as SK  # noqa: E402
 import webpush  # noqa: E402
-import gemini_proxy as GP  # noqa: E402
 from machines import Machine  # noqa: E402
 import machines as M  # noqa: E402
 
@@ -211,14 +210,13 @@ def build_argv(kind, base, msg):
             argv += ["--permission-mode", val("mode")]
     elif kind == "gemini":
         if val("model"):
-            argv += ["-m", val("model")]
+            argv += ["--model", val("model")]
         if val("effort"):
-            # gemini CLI doesn't have effort flags yet, ignore
-            pass
+            argv += ["--effort", val("effort")]
         if val("approval"):
-            # map to gemini's --approval-mode
-            mode_map = {"never": "yolo", "always": "default", "on-request": "default"}
-            argv += ["--approval-mode", mode_map.get(val("approval"), "default")]
+            # map to agy --mode
+            mode_map = {"never": "auto", "always": "accept-edits", "on-request": "accept-edits"}
+            argv += ["--mode", mode_map.get(val("approval"), "accept-edits")]
     elif kind == "codex":
         if val("model"):
             argv += ["-m", val("model")]
@@ -396,7 +394,6 @@ class Hub:
         self.key_swaps = {}        # (machine, sid) -> times of automatic swaps (loop guard)
         self.key_rates = KB.RateTracker()   # measured 7-day spend rate per key (from successive usage polls)
         self.key_moved = {}        # (machine, sid) -> last balancing move
-        self.gemini_proxies = {}   # key name -> GP.GeminiProxy (started lazily by env_for)
         self.sched_path = os.path.join(DATA, "schedules.json")
         self.todos_path = os.path.join(DATA, "todos.json")
         self.todos = self._load_todos()      # list of todo dicts
@@ -1004,13 +1001,9 @@ class Hub:
                 name = p.get("name")
                 if not name:
                     continue
-                if p.get("kind") == "gemini":
-                    # Gemini key: read from local accounting file or OAuth endpoint, no remote usage_url
-                    u = await self._fetch_gemini_key_usage(p)
-                else:
-                    if not p.get("value"):
-                        continue
-                    u = KB.merge_usage(self.key_usage.get(name), await self.fetch_key_usage(p["value"]))
+                if not p.get("value"):
+                    continue
+                u = KB.merge_usage(self.key_usage.get(name), await self.fetch_key_usage(p["value"]))
                 self.key_usage[name] = u
                 self.key_rates.observe(name, u)
                 if u.get("stale") or u.get("transient"):
@@ -1023,13 +1016,8 @@ class Hub:
                 pass
 
     async def _fetch_gemini_key_usage(self, profile):
-        """Usage for one Gemini key: local accounting (API key path) or OAuth quota endpoint."""
-        name = profile.get("name", "")
-        auth = profile.get("auth", "apikey")
-        if auth == "oauth":
-            out_proxy = profile.get("proxy") or None
-            return await GP.fetch_gemini_oauth_usage(self.http, out_proxy=out_proxy)
-        return GP.read_gemini_usage(DATA, name)
+        """Gemini key usage: not tracked (agy handles auth natively)."""
+        return {}
 
     def env_for(self, kind, key_name):
         if kind not in ("claude", "codex", "gemini") or not key_name:
@@ -1037,7 +1025,7 @@ class Hub:
         p = C.profile(self.cfg, key_name)
         if not p:
             raise ValueError(tr("没有名为 %s 的 Key", key_name))
-        # Native gemini CLI: use GEMINI_API_KEY env var + optional outbound proxy
+        # Native gemini CLI (agy): use GEMINI_API_KEY env var + optional outbound proxy
         if kind == "gemini" and p.get("kind") == "gemini":
             env = {
                 "GEMINI_API_KEY": p.get("value"),
@@ -1047,44 +1035,7 @@ class Hub:
                 env["HTTPS_PROXY"] = p["proxy"]
                 env["HTTP_PROXY"]  = p["proxy"]
             return env
-        # Legacy gemini-via-proxy path (kept for backward compat, but not used for new sessions)
-        if p.get("kind") == "gemini-proxy":
-            if kind != "claude":
-                raise ValueError(tr("Gemini Key 只能用于 Claude Code 会话"))
-            proxy = self._get_gemini_proxy(key_name, p)
-            if proxy is None:
-                raise ValueError(tr("Gemini 代理启动失败"))
-            log.info("env_for gemini key=%s proxy=%s", key_name, proxy.base_url)
-            # All DEFAULT_MODEL vars use claude aliases so Claude Code's local model
-            # validation passes; the proxy maps claude-* → gemini-* at request time.
-            return {
-                "ANTHROPIC_BASE_URL": proxy.base_url,
-                "ANTHROPIC_API_KEY": "sk-ant-gemini-via-glimpse",
-                "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5",
-                "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5",
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",
-            }
         return C.key_env(self.cfg, kind, p.get("value"))
-
-    def _get_gemini_proxy(self, key_name, profile):
-        """Return a started GeminiProxy for this key, starting one if needed."""
-        px = self.gemini_proxies.get(key_name)
-        if px and px.port:
-            return px
-        # Must be called from an async context (startup or phone_op); schedule start.
-        # At Hub.__init__ time the event loop isn't running, so this is lazy.
-        value = profile.get("value") or ""
-        auth = profile.get("auth", "apikey")
-        out_proxy = profile.get("proxy") or None
-        px = GP.GeminiProxy(key_name, value, DATA, out_proxy=out_proxy, auth=auth)
-        self.gemini_proxies[key_name] = px
-        # Fire and forget start in the running loop
-        try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(px.start())
-        except RuntimeError:
-            pass  # no loop yet; proxy will be started in startup()
-        return px  # port=0 until async start() completes; callers should await readiness
 
     # --- machine side
     def options(self):
@@ -2155,13 +2106,6 @@ class Hub:
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
         self.bg = [asyncio.ensure_future(self.state_loop()), asyncio.ensure_future(self.config_watch_loop()),
                    asyncio.ensure_future(self.code_watch_loop()), asyncio.ensure_future(self.sched_loop())]
-        # pre-start proxies for every configured gemini key, so the first session has a base_url at once
-        for p in self.cfg["keys"].get("profiles") or []:
-            if p.get("kind") == "gemini" and p.get("name"):
-                px = GP.GeminiProxy(p["name"], p.get("value") or "", DATA,
-                                    out_proxy=p.get("proxy") or None, auth=p.get("auth", "apikey"))
-                self.gemini_proxies[p["name"]] = px
-                await px.start()
         if self.cfg["keys"].get("usage_url") or any(p.get("kind") == "gemini" for p in self.cfg["keys"].get("profiles") or []):
             t = asyncio.ensure_future(self.key_usage_loop())
             t._kul = True
@@ -2174,8 +2118,6 @@ class Hub:
             t.cancel()
         for m in self.machines.values():
             await m.stop()
-        for px in self.gemini_proxies.values():
-            await px.stop()
         await self.http.close()
 
 

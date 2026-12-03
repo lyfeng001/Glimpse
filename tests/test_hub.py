@@ -30,31 +30,7 @@ def hub_mod(tmp_path, monkeypatch):
     return C, server
 
 
-@pytest.fixture()
-def gemini_mod(hub_mod, monkeypatch):
-    """hub_mod + a gemini key profile and a started proxy the tests can reach."""
-    C, server = hub_mod
-    cfg = C.load()
-    cfg["keys"]["profiles"].append({"name": "gk", "value": "AQ.testkey", "kind": "gemini"})
-    C.save(cfg)
-    import gemini_proxy as GP
-    import importlib
-    importlib.reload(GP)
-    h = server.Hub(cfg)
-
-    class _Px:
-        def __init__(self):
-            self.port = 18999
-            self.base_url = "http://127.0.0.1:18999"
-            self.started = []
-
-        async def start(self):
-            self.started.append(True)
-
-        async def stop(self):
-            self.started and self.started.clear()
-    h.gemini_proxies["gk"] = _Px()
-    return C, server, GP, h
+    return C, server
 
 
 def test_config_defaults_and_key_env(hub_mod):
@@ -1754,16 +1730,9 @@ def test_gemini_key_not_swappable_with_non_gemini(hub_mod):
     cfg["keys"]["profiles"].append({"name": "gk", "value": "AQ.test", "kind": "gemini"})
     h = server.Hub(cfg)
 
-    class _FakePx:
-        port = 19002
-        base_url = "http://127.0.0.1:19002"
-        async def start(self): pass
-        async def stop(self): pass
-    h.gemini_proxies["gk"] = _FakePx()
-
     class _M:
         id = "M1"
-        sessions = {"s1": {"sid": "s1", "kind": "claude", "key": "gk", "status": "idle"}}
+        sessions = {"s1": {"sid": "s1", "kind": "gemini", "key": "gk", "status": "idle"}}
         async def call(self, obj, timeout=20):
             return {"t": "restarted", "hot": False}
 
@@ -1776,34 +1745,7 @@ def test_gemini_key_not_swappable_with_non_gemini(hub_mod):
     asyncio.run(run())
 
 
-def test_gemini_usage_windows(tmp_path):
-    """read_gemini_usage() aggregates token counts into 5h and 7d windows."""
-    import sys, os, importlib
-    sys.path.insert(0, str(tmp_path.parent.parent / "hub"))  # ensure hub on path
-    import gemini_proxy as GP
-    importlib.reload(GP)
-    import time
-    now = time.time()
-    sdir = str(tmp_path)
-    path = os.path.join(sdir, "gemini_usage_gk.jsonl")
-    # 3 entries in 5h window, 2 more older than 5h but within 7d
-    with open(path, "w") as f:
-        for i in range(3):
-            f.write('{"ts":%f,"model":"gemini-4-neon","in":100,"out":50}\n' % (now - i * 1000))
-        for i in range(2):
-            f.write('{"ts":%f,"model":"gemini-4-neon","in":200,"out":100}\n' % (now - 20000 - i * 1000))
-    u = GP.read_gemini_usage(sdir, "gk")
-    w5 = next((w for w in u["windows"] if w["window_sec"] == 18000), None)
-    w7 = next((w for w in u["windows"] if w["window_sec"] == 604800), None)
-    assert w5 and w5["used"] == 3 * 150        # 3 entries × (100+50)
-    assert w7 and w7["used"] == 3 * 150 + 2 * 300  # all 5 entries
-    assert u["gemini"] is True
-    # rate-limited entry
-    with open(path, "a") as f:
-        f.write('{"ts":%f,"model":"gemini-4-neon","rate_limited":true}\n' % (now - 10))
-    u2 = GP.read_gemini_usage(sdir, "gk")
-    w5b = next(w for w in u2["windows"] if w["window_sec"] == 18000)
-    assert w5b["rate_limited"] is True
+
 
 
 # ---------------------------------------------------------------------------

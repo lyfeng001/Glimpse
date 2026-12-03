@@ -59,7 +59,7 @@ CODEX_FLAGS = ["-c", "tui.notifications=true", "-c", 'tui.notification_method="o
                # no upgrade prompt at startup: Enter on it (a key swap types "继续") runs `npm install -g
                # @openai/codex`, and a restart in the middle of that leaves no codex binary at all
                "-c", "check_for_update_on_startup=false"]
-DEFAULT_PRESETS = {"claude": {"argv": ["claude"]}, "codex": {"argv": ["codex"]}, "gemini": {"argv": ["gemini"]}, "shell": {"argv": []}}
+DEFAULT_PRESETS = {"claude": {"argv": ["claude"]}, "codex": {"argv": ["codex"]}, "gemini": {"argv": ["agy"]}, "shell": {"argv": []}}
 DETACH_KEY = b"\x1d"              # Ctrl-]
 # Language of what the daemon writes for people: system lines in chat, statuses, notification titles and errors.
 # The hub sends it (op "lang") after connecting and when it changes; kept across daemon restarts in sessions.json.
@@ -1542,6 +1542,9 @@ class Session:
         env.update({"TERM": "xterm-256color", "COLORTERM": "truecolor", "GLIMPSE_SID": self.sid,
                     "GLIMPSE_SOCK": self.d.sock_name, "TERM_PROGRAM": "glimpse",
                     "GLIMPSE_APPROVAL_WAIT": str(int(self.d.approval_wait))})
+        # agy installs to ~/.local/bin which may not be in the agent daemon's PATH
+        if self.kind == "gemini" and AGY_PATH not in env.get("PATH", ""):
+            env["PATH"] = AGY_PATH + ":" + env.get("PATH", "")
         if "ANTHROPIC_API_KEY" in self.env:
             # this session authenticates by API key (Gemini proxy): a token inherited from the daemon's
             # environment would make claude warn about both ANTHROPIC_AUTH_TOKEN and ANTHROPIC_API_KEY
@@ -5209,6 +5212,7 @@ def local_memory_config():
 
 
 KEY_ENV_DEFAULT = {"claude": "ANTHROPIC_AUTH_TOKEN", "codex": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"}
+AGY_PATH = os.path.expanduser("~/.local/bin")   # agy installs here; ensure sessions find it
 
 
 def local_launch(kind, key_name=None):

@@ -147,7 +147,32 @@ def _map_stop_reason(finish_reason: str | None) -> str:
 
 
 class GeminiProxy:
-    """One proxy instance per Gemini key.  Manages its own aiohttp server and session."""
+    """One proxy instance per Gemini key.  Manages its own aiohttp server and session.
+
+    Port assignment: each key gets a stable port derived from its name so that hub
+    restarts don't invalidate the ANTHROPIC_BASE_URL written into session settings files.
+    Port range 49200–49299 (loopback only, well outside ephemeral range on macOS/Linux).
+    """
+
+    # Stable port range for Gemini proxies (loopback only)
+    _PORT_BASE = 49200
+    _PORT_RANGE = 100
+    _used_ports: set[int] = set()
+
+    @staticmethod
+    def stable_port(key_name: str) -> int:
+        """Return a stable loopback port for this key (deterministic hash, no collision
+        within a small fleet of keys)."""
+        import hashlib
+        h = int(hashlib.md5(key_name.encode()).hexdigest(), 16)
+        base = GeminiProxy._PORT_BASE
+        rng = GeminiProxy._PORT_RANGE
+        for offset in range(rng):
+            port = base + (h + offset) % rng
+            if port not in GeminiProxy._used_ports:
+                GeminiProxy._used_ports.add(port)
+                return port
+        return base + h % rng  # fallback: allow collision
 
     def __init__(self, key_name: str, api_key: str, sdir: str, out_proxy: str | None = None, auth: str = "apikey"):
         self.key_name = key_name
@@ -157,7 +182,7 @@ class GeminiProxy:
         self.auth = auth   # "apikey" | "oauth"
         self._runner: web.AppRunner | None = None
         self._session: aiohttp.ClientSession | None = None
-        self.port: int = 0
+        self.port: int = self.stable_port(key_name)
 
     @property
     def base_url(self) -> str:
@@ -171,11 +196,13 @@ class GeminiProxy:
         app.router.add_get("/v1/models", self._handle_models)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
-        site = web.TCPSite(self._runner, "127.0.0.1", 0)
+        site = web.TCPSite(self._runner, "127.0.0.1", self.port)
         await site.start()
-        # Grab the actual bound port
+        # port is already set from stable_port(); verify it matched
         sock = site._server.sockets[0]  # type: ignore[union-attr]
-        self.port = sock.getsockname()[1]
+        actual = sock.getsockname()[1]
+        if actual != self.port:
+            self.port = actual  # shouldn't happen, but keep in sync
         log.info("gemini_proxy[%s] listening on %s", self.key_name, self.base_url)
 
     async def stop(self):
@@ -191,6 +218,7 @@ class GeminiProxy:
     async def _handle_models(self, request: web.Request) -> web.Response:
         """Return models list: both Gemini model ids and their Anthropic aliases so Claude Code
         can validate the --model flag regardless of which name the user picks."""
+        log.info("gemini_proxy[%s]: GET /v1/models", self.key_name)
         ids = set(MODEL_MAP.keys()) | set(MODEL_MAP.values()) | {DEFAULT_GEMINI_MODEL}
         return web.json_response({"data": [
             {"id": mid, "object": "model"} for mid in sorted(ids)
@@ -205,6 +233,8 @@ class GeminiProxy:
         oai_req = _build_oai_request(body)
         is_stream = bool(body.get("stream"))
         gemini_model = oai_req["model"]
+        log.info("gemini_proxy[%s]: messages model=%s -> %s (stream=%s)",
+                 self.key_name, body.get("model"), gemini_model, is_stream)
 
         url = GEMINI_OAI_BASE + "/chat/completions"
         headers = {

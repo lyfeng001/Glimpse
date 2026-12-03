@@ -1034,6 +1034,7 @@ class Hub:
             proxy = self._get_gemini_proxy(key_name, p)
             if proxy is None:
                 raise ValueError(tr("Gemini 代理启动失败"))
+            log.info("env_for gemini key=%s proxy=%s", key_name, proxy.base_url)
             return {
                 "ANTHROPIC_BASE_URL": proxy.base_url + "/v1",
                 "ANTHROPIC_API_KEY": "gemini-via-glimpse",
@@ -1401,6 +1402,9 @@ class Hub:
             p.send({"t": "error", "m": m.id, "sid": sid, "msg": "%s: %s" % (m.name, str(e) or tr("超时"))})
         except ValueError as e:
             p.send({"t": "error", "m": m.id, "sid": sid, "msg": str(e)})
+        except Exception as e:
+            log.exception("phone_op %s error: %s", op, e)
+            p.send({"t": "error", "m": m.id, "sid": sid, "msg": str(e) or type(e).__name__})
 
     def memory_cfg(self, m):
         """hub-wide memory settings, overridden per machine by machines[].memory."""

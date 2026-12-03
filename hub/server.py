@@ -1041,9 +1041,9 @@ class Hub:
                 # Override funcloud's default model env vars so Claude Code doesn't try to
                 # validate Anthropic model ids (like global.anthropic.claude-opus-5-5[1m])
                 # against the gemini proxy. The proxy's /v1/models returns gemini model ids.
-                "ANTHROPIC_DEFAULT_OPUS_MODEL": "gemini-4-hydrogen",
-                "ANTHROPIC_DEFAULT_SONNET_MODEL": "gemini-4-neon",
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "gemini-3.5-flash",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",
             }
         return C.key_env(self.cfg, kind, p.get("value"))
 
@@ -1652,7 +1652,7 @@ class Hub:
         # so Claude Code never tries to validate an Anthropic model id against the proxy.
         create_msg = dict(msg)
         if kind == "gemini" and not create_msg.get("model"):
-            create_msg["model"] = "gemini-4-neon"
+            create_msg["model"] = "claude-sonnet-5-5"
         argv = build_argv(run_kind, base, create_msg)
         resume_id = msg.get("resume_id")
         if resume_id is not None and (run_kind == "shell" or not isinstance(resume_id, str) or not RESUME_RE.match(resume_id)):

@@ -2877,9 +2877,6 @@ function fillAdv(kind) {
       { id: 'claude-opus-5-5',   label: 'gemini-4-hydrogen  (Opus → Hydrogen)' },
       { id: 'claude-sonnet-5-5', label: 'gemini-4-neon  (Sonnet → Neon)' },
       { id: 'claude-haiku-5-5',  label: 'gemini-3.5-flash  (Haiku → Flash)' },
-      { id: 'gemini-4-argon',    label: 'gemini-4-argon' },
-      { id: 'gemini-4-carbon',   label: 'gemini-4-carbon' },
-      { id: 'gemini-3.1-pro-preview', label: 'gemini-3.1-pro-preview' },
     ];
     const GEMINI_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
     const sel = $('#new-model-sel'); const keep = sel.value;

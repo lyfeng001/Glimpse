@@ -1545,6 +1545,9 @@ class Session:
         # agy installs to ~/.local/bin which may not be in the agent daemon's PATH
         if self.kind == "gemini" and AGY_PATH not in env.get("PATH", ""):
             env["PATH"] = AGY_PATH + ":" + env.get("PATH", "")
+        # Constant agy env: trust any workspace the session runs in (headless use)
+        if self.kind == "gemini":
+            env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
         if "ANTHROPIC_API_KEY" in self.env:
             # this session authenticates by API key (Gemini proxy): a token inherited from the daemon's
             # environment would make claude warn about both ANTHROPIC_AUTH_TOKEN and ANTHROPIC_API_KEY

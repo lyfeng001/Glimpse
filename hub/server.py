@@ -1025,12 +1025,12 @@ class Hub:
         p = C.profile(self.cfg, key_name)
         if not p:
             raise ValueError(tr("没有名为 %s 的 Key", key_name))
-        # Native gemini CLI (agy): use GEMINI_API_KEY env var + optional outbound proxy
+        # Native gemini CLI (agy): GEMINI_API_KEY is the swappable var.
+        # HTTPS_PROXY and GEMINI_CLI_TRUST_WORKSPACE are constants included
+        # in every restart so agy always has the proxy and workspace trust.
         if kind == "gemini" and p.get("kind") == "gemini":
-            env = {
-                "GEMINI_API_KEY": p.get("value"),
-                "GEMINI_CLI_TRUST_WORKSPACE": "true",
-            }
+            env = {"GEMINI_API_KEY": p.get("value"),
+                   "GEMINI_CLI_TRUST_WORKSPACE": "true"}
             if p.get("proxy"):
                 env["HTTPS_PROXY"] = p["proxy"]
                 env["HTTP_PROXY"]  = p["proxy"]

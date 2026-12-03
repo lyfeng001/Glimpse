@@ -1638,7 +1638,12 @@ class Hub:
         run_kind = "claude" if kind == "gemini" else kind   # gemini runs as claude + proxy
         preset = self.preset(m, run_kind)
         base = list(preset.get("argv") or ([] if run_kind == "shell" else [run_kind]))
-        argv = build_argv(run_kind, base, msg)
+        # For gemini sessions, inject a default gemini model if the user didn't pick one,
+        # so Claude Code never tries to validate an Anthropic model id against the proxy.
+        create_msg = dict(msg)
+        if kind == "gemini" and not create_msg.get("model"):
+            create_msg["model"] = "gemini-4-neon"
+        argv = build_argv(run_kind, base, create_msg)
         resume_id = msg.get("resume_id")
         if resume_id is not None and (run_kind == "shell" or not isinstance(resume_id, str) or not RESUME_RE.match(resume_id)):
             raise ValueError(tr("无效的会话 id"))

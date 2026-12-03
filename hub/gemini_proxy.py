@@ -165,9 +165,11 @@ class GeminiProxy:
     # --- request handlers -------------------------------------------------
 
     async def _handle_models(self, request: web.Request) -> web.Response:
-        """Return a minimal Anthropic-style models list."""
+        """Return models list: both Gemini model ids and their Anthropic aliases so Claude Code
+        can validate the --model flag regardless of which name the user picks."""
+        ids = set(MODEL_MAP.keys()) | set(MODEL_MAP.values()) | {DEFAULT_GEMINI_MODEL}
         return web.json_response({"data": [
-            {"id": k, "object": "model"} for k in MODEL_MAP
+            {"id": mid, "object": "model"} for mid in sorted(ids)
         ]})
 
     async def _handle_messages(self, request: web.Request) -> web.StreamResponse | web.Response:

@@ -194,6 +194,8 @@ class GeminiProxy:
         app = web.Application()
         app.router.add_post("/v1/messages", self._handle_messages)
         app.router.add_get("/v1/models", self._handle_models)
+        # catch-all: log any other path Claude Code asks for (count_tokens etc.)
+        app.router.add_route("*", "/{tail:.*}", self._handle_other)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
         site = web.TCPSite(self._runner, "127.0.0.1", self.port)
@@ -214,6 +216,17 @@ class GeminiProxy:
             self._session = None
 
     # --- request handlers -------------------------------------------------
+
+    async def _handle_other(self, request: web.Request) -> web.Response:
+        """Log any unexpected paths Claude Code requests so we can find validation endpoints."""
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:
+            pass
+        log.info("gemini_proxy[%s]: %s %s body=%s",
+                 self.key_name, request.method, request.path, str(body)[:200])
+        return web.json_response({"error": {"type": "not_found", "message": "not found"}}, status=404)
 
     async def _handle_models(self, request: web.Request) -> web.Response:
         """Return models list: both Gemini model ids and their Anthropic aliases so Claude Code

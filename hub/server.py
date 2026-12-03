@@ -1038,8 +1038,8 @@ class Hub:
             # All DEFAULT_MODEL vars use claude aliases so Claude Code's local model
             # validation passes; the proxy maps claude-* → gemini-* at request time.
             return {
-                "ANTHROPIC_BASE_URL": proxy.base_url + "/v1",
-                "ANTHROPIC_API_KEY": "gemini-via-glimpse",
+                "ANTHROPIC_BASE_URL": proxy.base_url,
+                "ANTHROPIC_API_KEY": "sk-ant-gemini-via-glimpse",
                 "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5",
                 "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-5-5",
                 "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",

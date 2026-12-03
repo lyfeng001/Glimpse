@@ -789,6 +789,11 @@ def prepare_claude_argv(argv, sid, sdir, env_extra=None, approval_wait=600, allo
         if "ANTHROPIC_API_KEY" in env_extra:
             # prevent "both ANTHROPIC_AUTH_TOKEN and ANTHROPIC_API_KEY set" warning
             base_env.pop("ANTHROPIC_AUTH_TOKEN", None)
+            # strip funcloud's DEFAULT model vars — they point to Anthropic model ids that
+            # won't exist on a gemini proxy; the proxy's /v1/models returns gemini ids instead
+            for k in ("ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                      "ANTHROPIC_DEFAULT_HAIKU_MODEL"):
+                base_env.pop(k, None)
         # settings env wins over the process env in claude, so a key swap must go here too
         merged["env"] = dict(base_env, **env_extra)
     if key_file:

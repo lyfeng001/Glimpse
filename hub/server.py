@@ -1037,6 +1037,12 @@ class Hub:
             return {
                 "ANTHROPIC_BASE_URL": proxy.base_url + "/v1",
                 "ANTHROPIC_API_KEY": "gemini-via-glimpse",
+                # Override funcloud's default model env vars so Claude Code doesn't try to
+                # validate Anthropic model ids (like global.anthropic.claude-opus-5-5[1m])
+                # against the gemini proxy. The proxy's /v1/models returns gemini model ids.
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "gemini-4-hydrogen",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "gemini-4-neon",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "gemini-3-flash",
             }
         return C.key_env(self.cfg, kind, p.get("value"))
 

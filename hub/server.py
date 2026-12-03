@@ -1037,9 +1037,16 @@ class Hub:
         p = C.profile(self.cfg, key_name)
         if not p:
             raise ValueError(tr("没有名为 %s 的 Key", key_name))
-        # Native gemini CLI: use GEMINI_API_KEY env var
+        # Native gemini CLI: use GEMINI_API_KEY env var + optional outbound proxy
         if kind == "gemini" and p.get("kind") == "gemini":
-            return {"GEMINI_API_KEY": p.get("value")}
+            env = {
+                "GEMINI_API_KEY": p.get("value"),
+                "GEMINI_CLI_TRUST_WORKSPACE": "true",
+            }
+            if p.get("proxy"):
+                env["HTTPS_PROXY"] = p["proxy"]
+                env["HTTP_PROXY"]  = p["proxy"]
+            return env
         # Legacy gemini-via-proxy path (kept for backward compat, but not used for new sessions)
         if p.get("kind") == "gemini-proxy":
             if kind != "claude":

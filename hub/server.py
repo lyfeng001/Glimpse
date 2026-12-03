@@ -1042,7 +1042,7 @@ class Hub:
                 # against the gemini proxy. The proxy's /v1/models returns gemini model ids.
                 "ANTHROPIC_DEFAULT_OPUS_MODEL": "gemini-4-hydrogen",
                 "ANTHROPIC_DEFAULT_SONNET_MODEL": "gemini-4-neon",
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "gemini-3-flash",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "gemini-3.5-flash",
             }
         return C.key_env(self.cfg, kind, p.get("value"))
 

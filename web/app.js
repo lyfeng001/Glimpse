@@ -2876,7 +2876,7 @@ function fillAdv(kind) {
     const GEMINI_MODELS = [
       { id: 'claude-opus-5-5',   label: 'gemini-4-hydrogen  (Opus 5.5 → Hydrogen)' },
       { id: 'claude-sonnet-5-5', label: 'gemini-4-neon  (Sonnet 5.5 → Neon)' },
-      { id: 'claude-haiku-5-5',  label: 'gemini-3-flash  (Haiku 5.5 → Flash)' },
+      { id: 'claude-haiku-5-5',  label: 'gemini-3.5-flash  (Haiku 5.5 → Flash)' },
     ];
     const GEMINI_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
     const sel = $('#new-model-sel'); const keep = sel.value;

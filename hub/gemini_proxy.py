@@ -41,10 +41,12 @@ MODEL_MAP = {
     "global.anthropic.claude-sonnet-5-5[1m]":    "gemini-4-neon",
     "gemini-4-neon":                             "gemini-4-neon",
     "gemini-4-neon[1m]":                         "gemini-4-neon",
-    "claude-haiku-5-5":                          "gemini-3-flash",
-    "global.anthropic.claude-haiku-5-5":         "gemini-3-flash",
-    "gemini-3-flash":                            "gemini-3-flash",
-    "gemini-3-flash[1m]":                        "gemini-3-flash",
+    "claude-haiku-5-5":                          "gemini-3.5-flash",
+    "global.anthropic.claude-haiku-5-5":         "gemini-3.5-flash",
+    "gemini-3.5-flash":                          "gemini-3.5-flash",
+    "gemini-3.5-flash[1m]":                      "gemini-3.5-flash",
+    "gemini-2.5-flash":                          "gemini-3.5-flash",
+    "gemini-2.5-flash[1m]":                      "gemini-3.5-flash",
     "claude-fable-5-1":                          "gemini-4-neon",
 }
 DEFAULT_GEMINI_MODEL = "gemini-4-neon"

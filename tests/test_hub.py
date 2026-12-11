@@ -2138,3 +2138,13 @@ def test_codex_create_passes_the_codex_home_choice(hub_mod):
     # the machine list tells the phone each machine's default
     assert h.presets_view(M({"codex": {"home": "glimpse"}}))["codex"]["home"] == "glimpse"
     assert h.presets_view(M({}))["codex"]["home"] == "official"
+
+
+def test_hub_agent_and_web_app_have_the_same_version(hub_mod):
+    # Settings shows the page's own APP_VERSION next to the hub's: a release bumps all three
+    import re
+    C, server = hub_mod
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    web = re.search(r"const APP_VERSION = '([^']+)'", open(os.path.join(root, "web", "app.js"), encoding="utf-8").read())
+    agent = re.search(r'^VERSION = "([^"]+)"', open(os.path.join(root, "agent", "glimpse_agent.py"), encoding="utf-8").read(), re.M)
+    assert web and agent and web.group(1) == agent.group(1) == server.VERSION

@@ -1144,3 +1144,76 @@ dialog.sheet.tall { min-height: min(560px, calc(var(--app-h) - var(--safe-t) - 1
 .sk-pick-empty { display: flex; flex-direction: column; gap: 4px; padding: 16px var(--s3) 12px; }
 .sk-pick-empty b { font-size: 15px; font-weight: 600; color: var(--text); }
 .sk-pick-empty span { font-size: 13px; line-height: 1.45; color: var(--text-2); }
+
+/* ---- images: composer strip, message thumbnails, drop target, files 图片 tab, viewer */
+.img-btn { font: inherit; }
+.attach { display: flex; gap: 8px; padding: 6px var(--s3) 0; overflow-x: auto; scrollbar-width: none; }
+.attach::-webkit-scrollbar { display: none; }
+.att { position: relative; flex: none; width: 64px; height: 64px; border-radius: 12px; overflow: hidden; background: var(--fill-2);
+  display: flex; align-items: center; justify-content: center; box-shadow: 0 0 0 1px var(--sep) inset; }
+.att img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.att-x { position: absolute; top: 3px; right: 3px; width: 22px; height: 22px; border-radius: 50%; display: flex; align-items: center; justify-content: center;
+  background: rgba(0,0,0,.62); color: #fff; }
+.att-x .ic { width: 12px; height: 12px; }
+#view.dropping .chat { outline: 2px dashed var(--accent-text); outline-offset: -8px; border-radius: 14px; }
+.msg-imgs { display: grid; gap: 4px; margin: -3px -9px 7px; }
+.msg-imgs.n1 { grid-template-columns: 1fr; } .msg-imgs.n2, .msg-imgs.n4 { grid-template-columns: 1fr 1fr; } .msg-imgs.n3 { grid-template-columns: 1fr 1fr 1fr; }
+.msg-imgs .mi { display: flex; align-items: center; justify-content: center; aspect-ratio: 1; min-width: 72px; border-radius: 12px; overflow: hidden;
+  background: rgba(255,255,255,.16); padding: 0; color: inherit; }
+.msg-imgs.n1 .mi { aspect-ratio: auto; max-height: 260px; min-height: 90px; }
+.msg-imgs .mi img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.msg-imgs.n1 .mi img { object-fit: contain; max-height: 260px; }
+.msg.user.has-imgs { padding-top: 12px; }
+.mi-gone { display: flex; flex-direction: column; align-items: center; gap: 2px; opacity: .8; font-size: 11px; }
+.msg.flash { animation: msgflash 1.4s ease; }
+@keyframes msgflash { 0%, 60% { box-shadow: 0 0 0 3px var(--accent-soft); } 100% { box-shadow: none; } }
+.up-bar { display: flex; align-items: center; gap: 8px; padding: 4px var(--s3) 8px; color: var(--text-2); font-size: 13px; }
+.f-chip.danger { color: var(--c-err); background: color-mix(in srgb, var(--c-err) 13%, transparent); }
+.up-day { padding: 10px var(--s3) 6px; font-size: 12px; font-weight: 600; color: var(--text-3); }
+.up-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; padding: 0 var(--s3); }
+.up-cell { position: relative; display: flex; flex-direction: column; gap: 4px; padding: 0; text-align: left; color: var(--text-2); }
+.up-th { display: flex; align-items: center; justify-content: center; aspect-ratio: 1; border-radius: 12px; overflow: hidden; background: var(--fill-2); }
+.up-th img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.up-cell.on .up-th { box-shadow: 0 0 0 2.5px var(--accent) inset; }
+.up-cell.on .up-th img { opacity: .78; }
+.up-chk { position: absolute; top: 6px; right: 6px; width: 22px; height: 22px; border-radius: 50%; background: rgba(0,0,0,.45);
+  box-shadow: 0 0 0 1.5px #fff inset; display: flex; align-items: center; justify-content: center; color: #fff; }
+.up-cell.on .up-chk { background: var(--accent); }
+.up-meta { font-size: 11px; padding: 0 2px; font-variant-numeric: tabular-nums; }
+.img-v-sub { margin: -2px 0 8px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.img-v-body { display: flex; justify-content: center; min-height: 140px; }
+.img-v-body img { max-width: 100%; max-height: 62vh; border-radius: var(--r-sm); object-fit: contain; background: var(--fill-2); }
+.img-v-acts { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: var(--s4); }
+
+/* ---- the + by the message box: 命令 / 技能 / 图片 fan out along an arc above it */
+.plus { position: relative; flex: none; width: 40px; height: 40px; }
+.plus-btn .ic { width: 22px; height: 22px; transition: transform .28s var(--ease); }
+.plus.open .plus-btn { background: var(--accent); color: var(--on-accent, #fff); }
+.plus.open .plus-btn .ic { transform: rotate(135deg); }
+/* the fan's box lies on the + itself: it never takes taps, only its buttons do, and the + (×) stays on top */
+.plus-fan { position: absolute; left: 0; bottom: 0; width: 40px; height: 40px; pointer-events: none; z-index: 30; }
+.plus.open .fan-it { pointer-events: auto; }
+.plus-btn { position: relative; z-index: 31; }
+.fan-it { position: absolute; left: -4px; bottom: -4px; width: 48px; height: 48px; padding: 0; border-radius: 50%; pointer-events: none;
+  display: flex; align-items: center; justify-content: center; color: var(--text); background: var(--elev);
+  box-shadow: var(--shadow-2), 0 0 0 .5px var(--line-2);
+  opacity: 0; transform: translate(0, 0) scale(.4);
+  transition: transform .3s var(--ease) var(--fd, 0ms), opacity .2s ease var(--fd, 0ms); }
+.plus.open .fan-it { opacity: 1; transform: translate(var(--fx), var(--fy)) scale(1); }
+.fan-it[hidden] { display: none; }
+.fan-ic { display: flex; align-items: center; justify-content: center; font: 700 18px var(--mono); }
+.fan-ic .ic { width: 21px; height: 21px; }
+.fan-it[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent-text); }
+.fan-lb { position: absolute; top: 50%; left: calc(100% + 8px); transform: translateY(-50%); white-space: nowrap; pointer-events: none;
+  font-size: 13px; font-weight: 600; color: var(--text); background: var(--elev); padding: 4px 10px; border-radius: var(--r-full);
+  box-shadow: var(--shadow-2), 0 0 0 .5px var(--line-2); opacity: 0; transition: opacity .2s ease calc(var(--fd, 0ms) + 120ms); }
+/* the rest of the dock steps back while the fan is open */
+#view.fanning .dock .keys, #view.fanning .composer .field, #view.fanning #btn-send, #view.fanning #attach, #view.fanning #v-card {
+  opacity: .28; pointer-events: none; transition: opacity .2s; }
+.plus.open .fan-lb { opacity: 1; }
+.fan-it:active { background: var(--fill-press); }
+/* a dim veil behind the fan so it reads as a menu */
+/* a dim veil over the chat while the fan is open (the dock's backdrop-filter traps fixed children, so it lives on #view) */
+.fan-veil { position: absolute; inset: 0; z-index: 3; background: rgba(0,0,0,.42); opacity: 0; pointer-events: none; transition: opacity .2s; }
+#view.fanning .fan-veil { opacity: 1; pointer-events: auto; }
+@media (prefers-reduced-motion: reduce) { .fan-it, .fan-lb, .plus-btn .ic { transition: none; } }

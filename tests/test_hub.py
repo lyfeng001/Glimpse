@@ -1722,121 +1722,48 @@ def test_gemini_create_defaults_to_agy(hub_mod):
     assert m.request["args"] == ["agy"] and p.response["t"] == "created"
 
 
-def test_gemini_create_rejects_non_gemini_key(hub_mod):
-    import asyncio, pytest
-    C, server = hub_mod
-    cfg = C.load()
-    h = server.Hub(cfg)
-    class _M:
-        id = "M1"
-        cfg = {"default_cwd": "/tmp"}
-    class _P:
-        def send(self, obj): pass
-    with pytest.raises(ValueError, match="Gemini"):
-        asyncio.run(h.create(_P(), _M(), {"kind": "gemini", "key": "k1", "cwd": "/tmp"}))
-
-
-def test_gemini_custom_key_saved_with_kind(hub_mod, monkeypatch):
-    """Saving a custom key from a Gemini session retains its protocol kind."""
+def test_gemini_sessions_never_get_a_key(hub_mod):
+    # agy signs in with the computer's own Google login (~/.gemini): no key, no key env, no proxy, whatever the
+    # phone, the preset or the balancer would pick
     import asyncio
     C, server = hub_mod
     cfg = C.load()
+    cfg["keys"]["profiles"] = [{"name": "k1", "value": "sk-1"}, {"name": "old-gemini", "value": "AQ.x", "kind": "gemini",
+                                                                 "proxy": "http://127.0.0.1:7890"}]
+    cfg["keys"].setdefault("balance", {})["mode"] = "least_used"
     h = server.Hub(cfg)
-    saved = []
-    monkeypatch.setattr(server.C, "save", lambda c: saved.append(c))
 
-    class _M:
+    class M:
         id = "M1"
-        sessions = {"s1": {"sid": "s1", "kind": "gemini", "key": "old", "status": "idle"}}
-        async def call(self, obj, timeout=20):
-            self.request = obj
-            return {"t": "restarted", "hot": False}
+        cfg = {"default_cwd": "/tmp", "presets": {"gemini": {"key": "old-gemini"}}}
+        sessions = {"g1": {"sid": "g1", "kind": "gemini", "status": "idle"}}
 
-    class _P:
-        sent = []
-        def send(self, obj): self.sent.append(obj)
+        async def call(self, msg, timeout=20):
+            self.request = msg
+            return {"t": "created", "s": {"sid": "abc123"}}
 
-    m, p = _M(), _P()
-    asyncio.run(h.restart(p, m, {"sid": "s1", "new_key": {"value": "AQ.new", "save_as": "new-gemini"}}))
-    profile = next(x for x in cfg["keys"]["profiles"] if x["name"] == "new-gemini")
-    assert profile["kind"] == "gemini"
-    assert m.request["env"]["GEMINI_API_KEY"] == "AQ.new"
-    assert m.request["key"] == "new-gemini"
-    assert saved
+    class P:
+        def send(self, obj):
+            self.response = obj
 
-
-
-def test_gemini_env_for_returns_base_url(hub_mod, tmp_path):
-    """env_for("gemini", gemini_key) returns GEMINI_API_KEY (native gemini CLI, no proxy)."""
-    C, server = hub_mod
-    cfg = C.load()
-    cfg["keys"]["profiles"].append({"name": "gk", "value": "AQ.test", "kind": "gemini"})
-    h = server.Hub(cfg)
-    env = h.env_for("gemini", "gk")
-    assert env is not None
-    assert env.get("GEMINI_API_KEY") == "AQ.test"
-
-
-def test_gemini_oauth_env_for_no_api_key(hub_mod):
-    """env_for("gemini", oauth_key) returns no GEMINI_API_KEY (agy reads from keyring)."""
-    C, server = hub_mod
-    cfg = C.load()
-    cfg["keys"]["profiles"].append({"name": "gk-oauth", "value": "", "kind": "gemini", "auth": "oauth"})
-    h = server.Hub(cfg)
-    env = h.env_for("gemini", "gk-oauth")
-    assert env is not None
-    assert "GEMINI_API_KEY" not in env
-    assert env.get("GEMINI_CLI_TRUST_WORKSPACE") == "true"
-
-
-def test_gemini_oauth_with_proxy(hub_mod):
-    """OAuth key with proxy sets HTTPS_PROXY but no GEMINI_API_KEY."""
-    C, server = hub_mod
-    cfg = C.load()
-    cfg["keys"]["profiles"].append({"name": "gk-oauth", "value": "", "kind": "gemini", "auth": "oauth", "proxy": "http://127.0.0.1:7890"})
-    h = server.Hub(cfg)
-    env = h.env_for("gemini", "gk-oauth")
-    assert env is not None
-    assert "GEMINI_API_KEY" not in env
-    assert env.get("HTTPS_PROXY") == "http://127.0.0.1:7890"
-    assert env.get("HTTP_PROXY") == "http://127.0.0.1:7890"
-
-
-def test_gemini_env_for_blocks_codex(hub_mod):
-    """A Gemini key cannot be used for a codex session (env_for returns None for mismatched kind)."""
-    C, server = hub_mod
-    cfg = C.load()
-    cfg["keys"]["profiles"].append({"name": "gk", "value": "AQ.test", "kind": "gemini"})
-    h = server.Hub(cfg)
-    # gemini key with claude/codex kind: env_for should not give a valid env
-    env_codex = h.env_for("codex", "gk")
-    assert env_codex is None or env_codex.get("GEMINI_API_KEY") is None
-
-
-def test_gemini_key_not_swappable_with_non_gemini(hub_mod):
-    """restart() must refuse to swap a Gemini session to a non-Gemini key and vice-versa."""
-    import asyncio, pytest as _pt
-    C, server = hub_mod
-    cfg = C.load()
-    cfg["keys"]["profiles"].append({"name": "gk", "value": "AQ.test", "kind": "gemini"})
-    h = server.Hub(cfg)
-
-    class _M:
-        id = "M1"
-        sessions = {"s1": {"sid": "s1", "kind": "gemini", "key": "gk", "status": "idle"}}
-        async def call(self, obj, timeout=20):
-            return {"t": "restarted", "hot": False}
-
-    class _P:
-        def send(self, obj): pass
-
-    async def run():
-        with _pt.raises(ValueError, match="[Gg]emini"):
-            await h.restart(_P(), _M(), {"sid": "s1", "key": "k1"})
-    asyncio.run(run())
-
-
-
+    m, p = M(), P()
+    for key in (None, "k1", "old-gemini"):
+        asyncio.run(h.create(p, m, {"kind": "gemini", "cwd": "/tmp", "key": key}))
+        assert m.request["env"] is None and m.request["key"] is None, key
+    assert h.env_for("gemini", "old-gemini") is None and h.env_for("gemini", "k1") is None
+    # the removed Gemini keys take no part in balancing; Claude / Codex still get keys
+    assert server.KB.pool(cfg) == ["k1"]
+    asyncio.run(h.create(p, m, {"kind": "codex", "cwd": "/tmp", "key": "k1"}))
+    assert m.request["key"] == "k1" and m.request["env"]
+    # a key change on a Gemini session is refused
+    m.request = None
+    with pytest.raises(ValueError):
+        asyncio.run(h.restart(p, m, {"sid": "g1", "key": "k1"}))
+    with pytest.raises(ValueError):
+        asyncio.run(h.restart(p, m, {"sid": "g1", "new_key": {"value": "AQ.new", "save_as": "n"}}))
+    assert m.request is None and not any(x["name"] == "n" for x in cfg["keys"]["profiles"])
+    # the keys view no longer tells the UI about key kinds
+    assert all(set(k) <= {"name", "usage", "exhausted"} for k in h.keys_view())
 
 
 # ---------------------------------------------------------------------------
@@ -2148,3 +2075,41 @@ def test_hub_agent_and_web_app_have_the_same_version(hub_mod):
     web = re.search(r"const APP_VERSION = '([^']+)'", open(os.path.join(root, "web", "app.js"), encoding="utf-8").read())
     agent = re.search(r'^VERSION = "([^"]+)"', open(os.path.join(root, "agent", "glimpse_agent.py"), encoding="utf-8").read(), re.M)
     assert web and agent and web.group(1) == agent.group(1) == server.VERSION
+
+
+def test_hub_checks_and_forwards_images(hub_mod):
+    import asyncio
+    C, server = hub_mod
+    h = server.Hub(C.load())
+
+    class _P:
+        def __init__(self): self.sent = []
+        def send(self, o): self.sent.append(o)
+        subs = set()
+
+    class _M:
+        id = "M1"; name = "m1"
+        sessions = {"c": {"sid": "c", "kind": "codex"}, "g": {"sid": "g", "kind": "gemini"}, "sh": {"sid": "sh", "kind": "shell"}}
+        def __init__(self): self.writes = []
+        def next_req(self): return 1
+        def write(self, o): self.writes.append(o)
+    m, p = _M(), _P()
+    h.machines["M1"] = m
+
+    def text(sid, images, **kw):
+        m.writes.clear(); p.sent.clear()
+        asyncio.run(h.phone_op(p, dict({"op": "text", "m": "M1", "sid": sid, "text": "look", "images": images}, **kw)))
+        return m.writes
+    w = text("c", [{"data": "AAAA", "name": "x.png", "evil": 1}], previews=["blob:x"])
+    assert w[0]["images"] == [{"data": "AAAA"}] and "previews" not in w[0]          # only the data goes on
+    assert text("g", [{"data": "AAAA"}])                                            # Gemini too
+    for sid, imgs in (("sh", [{"data": "AAAA"}]), ("c", []), ("c", [{"data": "A"}] * 11), ("c", [{"data": 5}]),
+                      ("c", [{"data": "A" * (server.IMAGE_MAX_B64 + 1)}]), ("c", "AAAA")):
+        assert text(sid, imgs) == [] and p.sent[-1]["t"] == "error", (sid, str(imgs)[:30])
+    # deleting uploads: a list of paths, checked
+    m.writes.clear()
+    asyncio.run(h.phone_op(p, {"op": "fs", "m": "M1", "sid": "c", "action": "upload_rm", "path": "", "paths": [".glimpse/uploads/a.png"]}))
+    assert m.writes[-1]["text"] == [".glimpse/uploads/a.png"]
+    m.writes.clear()
+    asyncio.run(h.phone_op(p, {"op": "fs", "m": "M1", "sid": "c", "action": "upload_rm", "path": "", "paths": "x"}))
+    assert m.writes == []

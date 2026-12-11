@@ -13,9 +13,7 @@
     "env": {"claude": "ANTHROPIC_AUTH_TOKEN", "codex": "OPENAI_API_KEY"},
     "profiles": [
       {"name": "key1", "value": "sk-..."},
-      {"name": "key2", "value": "sk-..."},
-      {"name": "gemini", "value": "AQ...", "kind": "gemini", "proxy": "http://127.0.0.1:7890"},
-      {"name": "gemini-oauth", "value": "", "kind": "gemini", "auth": "oauth", "proxy": "http://127.0.0.1:7890"}
+      {"name": "key2", "value": "sk-..."}
     ],
     "usage_url": ""
   },

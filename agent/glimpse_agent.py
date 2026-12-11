@@ -906,10 +906,20 @@ def parse_codex_line(d):
     return []
 
 
+IMAGE_MARK_RE = re.compile(r"<image\b[^>]*>\s*(</image>)?|\[Image\s*#\d+\]")
+
+
+def strip_image_marks(text):
+    """A user message without the markers the CLIs put for attached images: codex `<image name=[Image #1] ...>`,
+    Claude Code and codex `[Image #1]`."""
+    return IMAGE_MARK_RE.sub("", text or "").strip()
+
+
 def codex_message_key(text):
     """What makes two copies of one codex message the same: the text, so a response item and the item_completed
-    event that repeats it (or a task_complete that quotes the answer) collapse into one chat row."""
-    return " ".join(text.split())[:400]
+    event that repeats it (or a task_complete that quotes the answer) collapse into one chat row. Image markers
+    differ between the two copies and do not count."""
+    return " ".join(strip_image_marks(text).split())[:400]
 
 
 def codex_message(role, content):
@@ -1603,6 +1613,7 @@ class Session:
         self.ring = bytearray()
         self.ring_start = 0
         self.chat = []
+        self.sent_images = []          # [(text, [paths])] of messages sent with images, until the transcript shows them
         self.chat_seq = 0
         self.preview = ""
         self.subs = set()
@@ -1739,9 +1750,7 @@ class Session:
 
     def hot_key_setup(self, argv):
         """Before spawn: can this session's key be swapped live? Then write the key file and return
-        (env vars to remove, extra codex argv). None: classic env / settings key (a swap restarts).
-        agy reads GEMINI_API_KEY from its startup env, so a gemini session can never hot-swap:
-        a key change always restarts (gemini → gemini swaps are allowed by the hub)."""
+        (env vars to remove, extra codex argv). None: classic env / settings key (a swap restarts)."""
         self.key_file = None
         if len(self.env) != 1 or self.kind not in ("claude", "codex"):
             return None
@@ -1819,7 +1828,7 @@ class Session:
             argv = argv + ["--", self.first_prompt]
         self.first_prompt = None
         hot = self.hot_key_setup(argv)   # -> (env var the key replaces, extra argv) or None
-        if self.kind != "claude" and not hot:
+        if self.kind == "codex" and not hot:
             env.update(self.env)     # codex: export OPENAI_API_KEY=... ; claude: key goes into the settings file only
         if hot:
             for v in hot[0]:
@@ -1866,7 +1875,7 @@ class Session:
                 pre += 'export CODEX_HOME="$GLIMPSE_CODEX_HOME_SET"; unset GLIMPSE_CODEX_HOME_SET; '
             if self.kind == "codex" and hot:
                 pass
-            elif self.kind != "claude":
+            elif self.kind == "codex":
                 for k in self.env:
                     if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
                         env["GLIMPSE_KEY_" + k] = self.env[k]
@@ -2032,6 +2041,8 @@ class Session:
         A key change on a session that reads its key from a file is applied live instead (no restart), unless
         `cold`: claude keeps the key it had when a message started for all of that message's retries, so after a
         key that ran out the next message would still fail; a new process uses the new key at once."""
+        if self.kind == "gemini":
+            env = None                           # agy signs in with the computer's own Google login
         if env is not None and resume and not cold and self.swap_key(env, key):
             done(None)
             return
@@ -2268,7 +2279,11 @@ class Session:
 
     # --- chat / events
     def add_chat(self, role, text, extra=None):
-        if not text and role not in ("tool",):
+        if role == "user" and self.sent_images:
+            text, imgs = self.match_sent_images(text)
+            if imgs:
+                extra = dict(extra or {}, images=imgs)
+        if not text and role not in ("tool",) and not (extra or {}).get("images"):
             return None
         self.chat_seq += 1
         it = {"seq": self.chat_seq, "role": role, "text": clip(text, 20000), "ts": now()}
@@ -2280,6 +2295,17 @@ class Session:
         if role == "assistant":
             self.preview = clip(text.replace("\n", " "), 300)
         return it
+
+    def match_sent_images(self, text):
+        """(text without the image markers, image paths) for a user message we sent with images. Codex records an
+        image as `<image name=[Image #1] path="...">`, Claude Code as `[Image #1]`; the text typed after them
+        identifies the message (the oldest pending one with the same text, or any when the text is only images)."""
+        t = strip_image_marks(text)
+        for i, (sent, paths) in enumerate(self.sent_images):
+            if " ".join(sent.split()) == " ".join(t.split()):
+                del self.sent_images[i]
+                return t, paths
+        return text, []
 
     def maybe_auto_continue(self, err):
         """Transient error + auto-continue on: type "继续" after a backoff instead of stopping.
@@ -2871,6 +2897,15 @@ EN.update({
     "已完成本轮": "Turn done",
     "—— 无法恢复原对话，已开始新对话 ——": "—— Couldn't resume the conversation; a new one started ——",
     "恢复原对话失败 (code %s)": "Couldn't resume the conversation (code %s)",
+    "会话目录不存在": "The session's folder does not exist",
+    "一次最多 %d 张图片": "At most %d images at a time",
+    "图片数据无效": "Invalid image data",
+    "图片太大（每张最多 %d MB）": "Image too large (at most %d MB each)",
+    "只支持 PNG、JPEG、GIF、WebP 图片": "Only PNG, JPEG, GIF and WebP images",
+    "只能删除上传的图片": "Only uploaded images can be deleted",
+    "这个会话不能发图片": "This session cannot take images",
+    "图片已删除": "The image was deleted",
+    "图片太大，不能预览": "Image too large to preview",
     "—— 这段对话是在 OpenAI 官方开始的，Codex 不允许换到乐玩云，按官方继续 ——": "—— This conversation started on OpenAI's platform and Codex won't move it to the relay; continuing on OpenAI ——",
     "这段对话是在 OpenAI 官方开始的，Codex 不允许把它换到乐玩云。可以在乐玩云新开一个会话": "This conversation started on OpenAI's platform and Codex won't move it to the relay. Start a new relay session instead",
     "进程异常退出 (code %s)": "The process exited abnormally (code %s)",
@@ -4043,6 +4078,135 @@ def fs_create(root, rel, text=""):
     return {"created": fs_rel(base, p), "dir": False, "sig": fs_sig(data)}
 
 
+# Images sent from the phone / desktop with a message. They are written into the session's project, under
+# .glimpse/uploads/<day>/, a folder whose own .gitignore keeps it out of git, and never deleted on their own: the AI may
+# look at one again later, by its path. Claude Code, Codex and agy turn an image path pasted into their prompt into an
+# image attachment ([Image #1]), so the message is: every path, then the text.
+UPLOAD_DIR = ".glimpse/uploads"
+UPLOAD_MAX = 10 * 1024 * 1024          # bytes per image (the page sends them compressed, a few hundred KB)
+UPLOAD_COUNT = 10                      # images per message
+UPLOAD_TYPES = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
+UPLOAD_MAGIC = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF87a", "image/gif"),
+                (b"GIF89a", "image/gif"))
+
+
+def upload_mime(data):
+    """The image type of these bytes (by their header, not by what the client says), or None."""
+    for magic, mime in UPLOAD_MAGIC:
+        if data.startswith(magic):
+            return mime
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def upload_root(cwd):
+    """(real project dir, real uploads dir) of a session; the uploads dir is created with its .gitignore."""
+    base = os.path.realpath(cwd)
+    if not os.path.isdir(base):
+        raise ValueError(tr("会话目录不存在"))
+    root = os.path.join(base, *UPLOAD_DIR.split("/"))
+    os.makedirs(root, exist_ok=True)
+    real = os.path.realpath(root)
+    if not real.startswith(base.rstrip(os.sep) + os.sep):
+        raise ValueError(tr("路径不在会话目录内"))
+    gi = os.path.join(real, ".gitignore")
+    if not os.path.exists(gi):
+        with open(gi, "w") as f:
+            f.write("# images sent to the AI from Glimpse; kept out of git\n*\n")
+    return base, real
+
+
+def upload_save(cwd, images, t=None):
+    """Write the images of one message ([{"data": base64, "name"?}]) and return their paths relative to the
+    project, in order. Checks every image first, so a bad one leaves nothing half written."""
+    if not isinstance(images, list) or not images:
+        return []
+    if len(images) > UPLOAD_COUNT:
+        raise ValueError(tr("一次最多 %d 张图片", UPLOAD_COUNT))
+    blobs = []
+    for im in images:
+        try:
+            data = base64.b64decode((im or {}).get("data") or "", validate=True)
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError(tr("图片数据无效"))
+        if not data or len(data) > UPLOAD_MAX:
+            raise ValueError(tr("图片太大（每张最多 %d MB）", UPLOAD_MAX // (1024 * 1024)))
+        mime = upload_mime(data)
+        if not mime:
+            raise ValueError(tr("只支持 PNG、JPEG、GIF、WebP 图片"))
+        blobs.append((data, mime))
+    base, root = upload_root(cwd)
+    t = now() if t is None else t
+    day = time.strftime("%Y-%m-%d", time.localtime(t))
+    stamp = time.strftime("%H%M%S", time.localtime(t))
+    d = os.path.join(root, day)
+    os.makedirs(d, exist_ok=True)
+    out = []
+    for i, (data, mime) in enumerate(blobs):
+        name = "%s-%s%s" % (stamp, os.urandom(3).hex(), UPLOAD_TYPES[mime])
+        fd = os.open(os.path.join(d, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        out.append(fs_rel(base, os.path.join(d, name)))
+    return out
+
+
+def upload_list(cwd):
+    """The session project's uploads, newest first: [{"path", "size", "mtime"}] (no image data)."""
+    base = os.path.realpath(cwd)
+    root = os.path.join(base, *UPLOAD_DIR.split("/"))
+    out = []
+    if not os.path.isdir(root):
+        return out
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [x for x in dns if not x.startswith(".")]
+        for fn in fns:
+            if os.path.splitext(fn)[1].lower() not in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+                continue
+            p = os.path.join(dp, fn)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            out.append({"path": fs_rel(base, p), "size": st.st_size, "mtime": st.st_mtime})
+    out.sort(key=lambda x: -x["mtime"])
+    return out[:2000]
+
+
+def upload_read(cwd, rel):
+    """One uploaded image for a thumbnail or the viewer: {"path", "mime", "data"}; only files in .glimpse/uploads."""
+    base = os.path.realpath(cwd)
+    root = os.path.realpath(os.path.join(base, *UPLOAD_DIR.split("/")))
+    _, p = fs_resolve(base, rel)
+    if not p.startswith(root + os.sep) or not os.path.isfile(p):
+        raise ValueError(tr("图片已删除"))
+    if os.path.getsize(p) > FS_IMAGE_MAX:
+        raise ValueError(tr("图片太大，不能预览"))
+    with open(p, "rb") as f:
+        data = f.read(FS_IMAGE_MAX)
+    mime = upload_mime(data)
+    if not mime:
+        raise ValueError(tr("只支持 PNG、JPEG、GIF、WebP 图片"))
+    return {"path": fs_rel(base, p), "mime": mime, "data": b64e(data)}
+
+
+def upload_delete(cwd, paths):
+    """Delete uploads (paths relative to the project); only files inside .glimpse/uploads. Returns those deleted."""
+    if not isinstance(paths, list) or len(paths) > 500:
+        raise ValueError(tr("无效的路径"))
+    base = os.path.realpath(cwd)
+    root = os.path.realpath(os.path.join(base, *UPLOAD_DIR.split("/")))
+    done = []
+    for rel in paths:
+        _, p = fs_resolve(base, rel)
+        if not p.startswith(root + os.sep) or not os.path.isfile(p) or os.path.basename(p) == ".gitignore":
+            raise ValueError(tr("只能删除上传的图片"))
+        os.remove(p)
+        done.append(fs_rel(base, p))
+    return done
+
+
 def fs_mkdir(root, rel):
     base, p = fs_new_path(root, rel)
     os.makedirs(p)
@@ -4474,9 +4638,9 @@ class Daemon:
                 sid = os.urandom(3).hex()
         nm = name or "%s · %s" % (kind, os.path.basename(cwd) or cwd)
         s = Session(self, sid, kind, nm, cwd, argv, int(cols or 100), int(rows or 32))
-        if env:
+        if env and kind != "gemini":            # agy uses the computer's own Google login, never a key
             s.env = {str(k): str(v) for k, v in env.items()}
-        s.key = key
+        s.key = key if kind != "gemini" else None
         s.init_cmds = cmds
         if isinstance(first_prompt, str) and first_prompt.strip() and not resume_id and kind != "shell":
             if len(first_prompt) > 20000 or "\x00" in first_prompt:
@@ -4586,6 +4750,25 @@ class Daemon:
                 self.send(c2, {"t": "error", "msg": tr("技能库没有回应")})
         self.later(25, late)
         self.broadcast({"t": "skills_req", "id": rid, "sid": m["sid"], "action": m["action"], "args": m["args"]})
+
+    def send_with_images(self, s, text, images):
+        """op text with images: write them into the project, paste each path (the CLI turns it into an image
+        attachment), then type the text and Enter. Returns the saved paths."""
+        paths = upload_save(s.cwd, images)
+        if not paths:
+            self.type_text(s, text)
+            return paths
+        s.sent_images = (s.sent_images + [((text or "").strip(), paths)])[-20:]
+        base = os.path.realpath(s.cwd)
+        gap = 0.45
+        for k, rel in enumerate(paths):
+            full = os.path.join(base, rel)
+            # bracketed paste, so the CLI sees a dropped file; a space keeps the next path apart
+            data = b"\x1b[200~" + full.encode() + b"\x1b[201~" + b" "
+            self.later(gap * k, lambda data=data: s.fd is not None and s.write(data))
+        rest = (text or "").replace("\r\n", "\n")
+        self.later(gap * len(paths) + 0.3, lambda: s.fd is not None and self.type_text(s, rest))
+        return paths
 
     def type_text(self, s, text):
         text = text.replace("\r\n", "\n")
@@ -4910,7 +5093,10 @@ class Daemon:
         fns = {"list": lambda: fs_list(s.cwd, path), "read": lambda: fs_read(s.cwd, path, force),
                "git": lambda: fs_git(s.cwd), "diff": lambda: fs_diff(s.cwd, path, force),
                "write": lambda: fs_write(s.cwd, path, text, sig, force), "create": lambda: fs_create(s.cwd, path, text or ""),
-               "mkdir": lambda: fs_mkdir(s.cwd, path)}
+               "mkdir": lambda: fs_mkdir(s.cwd, path),
+               "uploads": lambda: {"uploads": upload_list(s.cwd), "dir": UPLOAD_DIR},
+               "thumb": lambda: upload_read(s.cwd, path),
+               "upload_rm": lambda: {"deleted": upload_delete(s.cwd, text if isinstance(text, list) else [path])}}
         fn = fns.get(action)
         if fn is None:
             self.send(c, dict(head, error="unknown action"))
@@ -5115,7 +5301,13 @@ class Daemon:
                     if is_user_keys(data):
                         s.user_input()
             elif op == "text":
-                self.type_text(s, m.get("text") or "")
+                if m.get("images"):
+                    if s.kind not in ("claude", "codex", "gemini"):
+                        raise RuntimeError(tr("这个会话不能发图片"))
+                    paths = self.send_with_images(s, m.get("text") or "", m.get("images"))
+                    self.send(c, {"t": "ok", "req": req, "sid": sid, "images": paths})
+                else:
+                    self.type_text(s, m.get("text") or "")
                 s.user_input()
             elif op == "resize":
                 s.resize(m.get("cols") or s.cols, m.get("rows") or s.rows)
@@ -5797,7 +5989,7 @@ def local_memory_config():
     return out
 
 
-KEY_ENV_DEFAULT = {"claude": "ANTHROPIC_AUTH_TOKEN", "codex": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY"}
+KEY_ENV_DEFAULT = {"claude": "ANTHROPIC_AUTH_TOKEN", "codex": "OPENAI_API_KEY"}
 AGY_PATH = os.path.expanduser("~/.local/bin")   # agy installs here; ensure sessions find it
 
 
@@ -5830,8 +6022,9 @@ def local_launch(kind, key_name=None):
                 base = [str(x) for x in pre]
             break
     name = pkey if key_name is None else (None if key_name == "none" else key_name)
-    if not name or kind not in ("claude", "codex", "gemini"):
-        if key_name not in (None, "none") and kind not in ("claude", "codex", "gemini"):
+    if not name or kind not in ("claude", "codex"):
+        # gemini (agy) signs in with the computer's own Google login: no key
+        if key_name not in (None, "none") and kind not in ("claude", "codex"):
             raise RuntimeError("--key needs claude or codex")
         return base, None, None
     keys = cfg.get("keys") if isinstance(cfg.get("keys"), dict) else {}

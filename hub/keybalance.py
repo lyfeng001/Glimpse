@@ -107,8 +107,8 @@ def mode_of(cfg):
 
 
 def pool(cfg):
-    """Key names that take part in balancing (in config order). Gemini keys are excluded: they use a different
-    protocol path (local proxy) and cannot be swapped with non-Gemini keys."""
+    """Key names that take part in balancing (in config order). Entries with a `kind` (the removed Gemini keys)
+    are left out: Antigravity sessions use the computer's own Google login."""
     keys = cfg.get("keys") or {}
     ex = set(((keys.get("balance") or {}).get("exclude")) or [])
     return [p["name"] for p in keys.get("profiles") or []

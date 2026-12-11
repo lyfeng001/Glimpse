@@ -2583,6 +2583,122 @@ SCUTIL = """<dictionary> {
 }"""
 
 
+def test_gemini_session_runs_on_the_computers_own_login(tmp_path, monkeypatch):
+    # an old saved session or a stale hub may still pass a key: agy gets neither the key nor a proxy, and keeps HOME
+    t, off, gl = _homes(tmp_path, monkeypatch)
+    for v in A.PROXY_VARS + ("GEMINI_API_KEY",):
+        monkeypatch.delenv(v, raising=False)
+    d = _daemon(tmp_path)
+    monkeypatch.setattr(A.Session, "spawn", lambda self, resume=False: setattr(self, "fd", 99) or setattr(self, "pid", 1))
+    monkeypatch.setattr(d.sel, "register", lambda *a, **k: None, raising=False)
+    s = d.create("gemini", str(tmp_path), None, ["agy"], 80, 24, {"GEMINI_API_KEY": "AQ.x", "HTTPS_PROXY": "http://127.0.0.1:7890"},
+                 "old-gemini", sid="aaaaaa")
+    assert s.env == {} and s.key is None
+    s.restart({"GEMINI_API_KEY": "AQ.y"}, "k", True, lambda e: None)
+    assert s.env == {} and s.key is None
+
+
+
+def test_gemini_spawn_has_no_key_and_no_proxy(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for v in A.PROXY_VARS + ("GEMINI_API_KEY",):
+        monkeypatch.delenv(v, raising=False)
+
+    class Stop(Exception):
+        pass
+    got = {}
+    monkeypatch.setattr(A.pty, "fork", lambda: (0, 0))
+    monkeypatch.setattr(os, "execvpe", lambda f, a, e: got.update(argv=a, env=e) or (_ for _ in ()).throw(Stop()))
+    monkeypatch.setattr(os, "chdir", lambda p: None)
+    monkeypatch.setattr(os, "_exit", lambda c: (_ for _ in ()).throw(Stop()))
+    g = A.Session(_daemon(tmp_path), "bbbbbb", "gemini", "x", str(tmp_path), ["agy"], 80, 24)
+    g.env = {"GEMINI_API_KEY": "AQ.z"}              # even if one got in somehow
+    with pytest.raises(Stop):
+        g.spawn(resume=False)
+    assert "GEMINI_API_KEY" not in got["env"] and not any(v in got["env"] for v in A.PROXY_VARS)
+    assert got["env"]["HOME"] == str(tmp_path) and got["env"]["GEMINI_CLI_TRUST_WORKSPACE"] == "true"
+    assert "GEMINI_API_KEY" not in got["argv"][4]
+    # gli run gemini --key ...: refused, and the preset key is ignored
+    assert A.local_launch("gemini")[1:] == (None, None)
+
+
+def _png(w=4, h=4):
+    import struct, zlib
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * w for _ in range(h))
+    ch = lambda t_, d: struct.pack(">I", len(d)) + t_ + d + struct.pack(">I", zlib.crc32(t_ + d) & 0xffffffff)
+    return b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + ch(b"IDAT", zlib.compress(raw)) + ch(b"IEND", b"")
+
+
+def test_uploads_are_saved_in_the_project_out_of_git_and_managed(tmp_path):
+    import base64
+    proj = tmp_path / "proj"; proj.mkdir()
+    b64 = lambda data: {"data": base64.b64encode(data).decode()}
+    paths = A.upload_save(str(proj), [b64(_png()), b64(b"\xff\xd8\xff\xe0" + b"x" * 50)], t=1796000000)
+    assert len(paths) == 2 and all(p.startswith(".glimpse/uploads/") for p in paths)
+    assert paths[0].endswith(".png") and paths[1].endswith(".jpg")
+    assert (proj / ".glimpse/uploads/.gitignore").read_text().splitlines()[-1] == "*"       # out of git
+    assert (proj / paths[0]).read_bytes() == _png()
+    listed = A.upload_list(str(proj))
+    assert sorted(x["path"] for x in listed) == sorted(paths) and all(x["size"] > 0 for x in listed)
+    r = A.upload_read(str(proj), paths[0])
+    assert r["mime"] == "image/png" and base64.b64decode(r["data"]) == _png()
+    # the type comes from the bytes, not the name; junk, too many and too large are refused, nothing half written
+    for bad in ([b64(b"<svg onload=x>")], [b64(_png())] * (A.UPLOAD_COUNT + 1), [{"data": "%%%"}],
+                [b64(_png()), b64(b"not an image")]):
+        with pytest.raises(ValueError):
+            A.upload_save(str(proj), bad)
+    assert len(A.upload_list(str(proj))) == 2
+    # deleting: only uploads; the .gitignore and anything outside stay
+    (proj / "keep.png").write_bytes(_png())
+    for bad in (["keep.png"], [".glimpse/uploads/.gitignore"], ["../x.png"], [".glimpse/uploads/nope.png"]):
+        with pytest.raises(ValueError):
+            A.upload_delete(str(proj), bad)
+    assert A.upload_delete(str(proj), [paths[0]]) == [paths[0]] and not (proj / paths[0]).exists()
+    with pytest.raises(ValueError):
+        A.upload_read(str(proj), paths[0])                 # gone: the chat shows it as deleted
+    with pytest.raises(ValueError):
+        A.upload_read(str(proj), "keep.png")               # not an upload
+
+
+def test_a_message_with_images_pastes_the_paths_then_the_text(tmp_path):
+    import base64
+    d = _daemon(tmp_path)
+    proj = tmp_path / "p"; proj.mkdir()
+    s = A.Session(d, "s1", "codex", "n", str(proj), ["codex"], 80, 24)
+    s.fd = 7
+    wrote = []
+    s.write = lambda data: wrote.append(data)
+    paths = d.send_with_images(s, "what colour is this", [{"data": base64.b64encode(_png()).decode()}] * 2)
+    assert len(paths) == 2
+    while d.timers:                                 # the paths, then the text, then its Enter (a timer of its own)
+        d.timers.sort(key=lambda x: x[0])
+        d.timers.pop(0)[1]()
+    real = os.path.realpath(str(proj))
+    pasted = [w for w in wrote if w.startswith(b"\x1b[200~")]
+    assert pasted == [b"\x1b[200~" + (real + "/" + p).encode() + b"\x1b[201~ " for p in paths]   # bracketed paste each
+    assert b"what colour is this" in b"".join(wrote) and wrote[-1] == b"\r"
+    assert b"".join(wrote).index(b"what colour") > b"".join(wrote).index(paths[-1].encode())      # text after the images
+    # the transcript's copy of the message gets the images; the markers the CLIs add are not shown
+    it = s.add_chat("user", '<image name=[Image #1] path="%s"></image>[Image #1] [Image #2]  what colour is this' % paths[0])
+    assert it["text"] == "what colour is this" and it["images"] == paths and s.sent_images == []
+    # codex records it twice (response item, item_completed without the markers): still one chat row
+    assert A.codex_message_key("[Image #1] [Image #2] what colour is this") == A.codex_message_key("what colour is this")
+    # only images, no text
+    paths2 = d.send_with_images(s, "", [{"data": base64.b64encode(_png()).decode()}])
+    it2 = s.add_chat("user", "[Image #1]")
+    assert it2 and it2["images"] == paths2 and it2["text"] == ""
+    # op text: refused for a shell, answered with the saved paths otherwise
+    sent = []
+    d.send = lambda c, o: sent.append(o)
+    d.sessions["s1"] = s
+    d.handle(None, {"op": "text", "sid": "s1", "req": 4, "text": "hi", "images": [{"data": base64.b64encode(_png()).decode()}]})
+    assert sent[-1]["t"] == "ok" and len(sent[-1]["images"]) == 1
+    sh = A.Session(d, "s2", "shell", "n", str(proj), [], 80, 24); sh.fd = 8; sh.write = lambda data: None
+    d.sessions["s2"] = sh
+    d.handle(None, {"op": "text", "sid": "s2", "req": 5, "text": "hi", "images": [{"data": base64.b64encode(_png()).decode()}]})
+    assert sent[-1]["t"] == "error"
+
+
 def test_system_proxy_becomes_proxy_env(monkeypatch):
     monkeypatch.setattr(A.sys, "platform", "darwin")
     env = A.system_proxy_env(lambda: SCUTIL)

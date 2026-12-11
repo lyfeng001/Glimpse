@@ -261,20 +261,10 @@ const WIDGETS = [
       // usage.stale: the last numbers, the lookup failing for now
       const bad = (u) => u.error && !u.transient;
       const staleTxt = (u) => T('更新于 %a', { a: ago(u.ts) });
-      const isGemini = (k) => k.kind === 'gemini';
       if (ctx.scope === 'session') {
         const k = ctx.s && ctx.s.key && keys.find((x) => x.name === ctx.s.key); if (!k) return null;
         if (k.usage.error) return '<div class="w-col"><div class="w-sub">Key ' + esc(k.name) + '</div><div class="w-big" style="font-size:15px' + (bad(k.usage) ? ';color:var(--c-err)">' + T('不可用') : '">' + T('暂时查不到')) + '</div><div class="w-sub">' + esc(k.usage.error) + '</div></div>';
         const w = week(k.usage), s5 = short(k.usage);
-        if (isGemini(k)) {
-          // Gemini: no limit ceiling, show raw token counts for the two windows
-          const wLabel = w ? (w.label || T('本周')) : T('本周');
-          const sLabel = s5 ? (s5.label || T('5 小时')) : T('5 小时');
-          return '<div class="w-col"><div class="w-sub">Gemini · ' + esc(k.name) + (k.usage.stale ? ' · ' + esc(staleTxt(k.usage)) : '') +
-            (k.usage.rate_limited ? ' · <span style="color:var(--c-warn)">' + T('速率限制') + '</span>' : '') + '</div>' +
-            '<div class="w-big">' + pctTxt(w) + '<small>' + esc(wLabel) + '</small></div>' +
-            '<div class="w-sub">' + esc(sLabel) + ' ' + pctTxt(s5) + (k.usage.today_requests ? T(' · 今日 ') + k.usage.today_requests + T(' 次') : '') + '</div></div>';
-        }
         return '<div class="w-col"><div class="w-sub">Key ' + esc(k.name) + (k.exhausted ? T(' · 已用完') : '') + (k.usage.stale ? ' · ' + esc(staleTxt(k.usage)) : '') + '</div><div class="w-big">' + pctTxt(w) +
           ('<small>' + T('7 天') + '</small></div><div class="w-sub">' + T('5 小时 ')) + pctTxt(s5) + (k.usage.today_cost != null ? T(' · 今日 $') + k.usage.today_cost : '') + '</div></div>';
       }
@@ -284,11 +274,6 @@ const WIDGETS = [
         if (bad(k.usage)) return '<div class="w-row"><span class="grow">' + esc(k.name) + ('</span><span style="color:var(--c-err)">' + T('不可用') + '</span></div>');
         if (k.usage.error) return '<div class="w-row"><span class="grow">' + esc(k.name) + ('</span><span class="sub">' + T('暂时查不到') + '</span></div>');
         const w = week(k.usage);
-        if (isGemini(k)) {
-          const rateLimited = k.usage.rate_limited || (w && w.rate_limited);
-          const display = rateLimited ? '<span style="color:var(--c-warn)">' + T('速率限制') + '</span>' : pctTxt(w);
-          return '<div class="w-row"><span class="grow">' + esc(k.name) + ' <span class="sub">Gemini</span></span>' + display + '</div>';
-        }
         return '<div class="w-row"' + (k.usage.stale ? ' title="' + esc(staleTxt(k.usage) + ' · ' + (k.usage.stale_error || '')) + '"' : '') + '><span class="grow">' + esc(k.name) + (k.usage.stale ? ' <span class="sub">' + T('未更新') + '</span>' : '') + '</span>' +
           meter(w ? w.percent : 0) + '<b style="min-width:34px;text-align:right">' + pctTxt(w) + '</b></div>';
       }).join('');
@@ -655,8 +640,17 @@ function wsConfirmed() { return !!(S.ws && S.ws.readyState === 1 && S.wsOk && pe
 function flushOutbox() {
   if (!S.outbox.length || !wsConfirmed()) return;
   const q = S.outbox; S.outbox = [];
-  for (const o of q) send(o);
+  for (const o of q) sendText(o);
   renderOutbox();
+}
+// a message with images: until the transcript shows it (the CLI attaches the images first, a few seconds), the chat
+// keeps a bubble with the thumbnails; the previews are page-local object URLs and never go to the hub
+const SENT = [];                     // [{m, sid, text, previews, ts}]
+function sendText(o) {
+  const { previews, ...msg } = o;
+  if (!send(msg)) return false;
+  if (o.images) { SENT.push({ m: o.m, sid: o.sid, text: o.text, previews: previews || [], ts: Date.now() }); renderOutbox(); }
+  return true;
 }
 function setConn(state, text) {
   const c = $('#conn');
@@ -1232,6 +1226,9 @@ function openSession(m, sid, fromRoute) {
   for (const d of $$('dialog.sheet[open]')) d.close();
   const s = session(m, sid);
   S.view = { m, sid, off: null, chatNext: null, ready: false, items: new Map(), sized: false, cardSig: null, approving: null, approvingId: null };
+  composerHint();
+  imgClear();
+  plusOpen(false);
   if (!fromRoute && location.hash !== '#' + m + '/' + sid) history.pushState({ glimpse: 1 }, '', '#' + m + '/' + sid);
   show('view', 'fwd');
   const chat = $('#chat'); chat.innerHTML = '';
@@ -1329,6 +1326,8 @@ function renderView() {
   renderCard();
   $('#btn-slash').hidden = s.kind !== 'claude' && s.kind !== 'codex';
   $('#btn-skill').hidden = !AI_KINDS.includes(s.kind);
+  $('#btn-img').hidden = !imgKinds(s);
+  plusSync();
   if ($('#btn-skill').hidden && !$('#skill-pop').hidden) skillPopOpen(false);
   else if (!$('#skill-pop').hidden) skillPopOpen(true);
   if (!!s.menu !== !!v.hadMenu) { v.hadMenu = !!s.menu; scheduleLive(); }
@@ -1417,7 +1416,8 @@ $('#seg').addEventListener('keydown', (e) => {
 // Phones: a third tab next to 对话 / 终端. Wide screens: a column on the left that stays next to chat / terminal
 // (toggled with #btn-files). The agent confines every request to the session's directory and never writes.
 const WIDE_FILES = matchMedia('(min-width: 1200px)');
-const FS = { key: null, open: new Set(['']), dirs: {}, tab: 'tree', git: null, file: null, edit: null, lastDir: '', wrap: false, stale: true, at: 0 };
+const FS = { key: null, open: new Set(['']), dirs: {}, tab: 'tree', git: null, file: null, edit: null, lastDir: '', wrap: false, stale: true, at: 0,
+  uploads: null, imgSel: new Set(), imgPick: false };
 function filesWide() { return WIDE_FILES.matches; }
 function filesColumn() { return filesWide() && LS.getItem('glimpse.filesCol') !== '0'; }
 function layoutPanes() {
@@ -1515,6 +1515,7 @@ function fsSend(action, path, force, extra) {
 // reload what is shown (open folders, git status, the open file); quiet = keep the old content until the new arrives
 function fsRefresh(quiet) {
   FS.stale = false; FS.at = Date.now();
+  if (imgKinds(S.view && session(S.view.m, S.view.sid))) fsSend('uploads');
   for (const p of FS.open) {
     const d = FS.dirs[p];
     if (!d || !quiet) FS.dirs[p] = Object.assign({}, d || {}, { loading: true });
@@ -1532,6 +1533,18 @@ function fsChanged() {
 }
 function onFs(m) {
   const v = S.view;
+  if (v && m.m === v.m && m.sid === v.sid && m.action === 'thumb') { onThumb(m); return; }
+  if (v && m.m === v.m && m.sid === v.sid && m.action === 'upload_rm') {
+    if (m.error) { toast(T('删除失败'), m.error, null, 'error'); return; }
+    for (const p of m.deleted || []) { THUMB.gone.add(p); delete THUMB.data[p]; }
+    for (const p of m.deleted || []) for (const b of $$('[data-imgview="' + CSS.escape(p) + '"]')) b.innerHTML = thumbImg(p);
+    FS.imgSel.clear(); fsSend('uploads'); toast(T('已删除 %a 张图片', { a: (m.deleted || []).length }), '', null, 'done');
+    return;
+  }
+  if (v && m.m === v.m && m.sid === v.sid && m.action === 'uploads') {
+    FS.uploads = m.error ? { error: m.error } : { items: m.uploads || [] };
+    renderFiles(); return;
+  }
   if (!v || m.m !== v.m || m.sid !== v.sid || FS.key !== v.m + '/' + v.sid) return;
   if (m.action === 'list') {
     FS.dirs[m.path || ''] = m.error ? { error: m.error } : { entries: m.entries || [], more: m.more };
@@ -1592,8 +1605,44 @@ function renderFiles() {
   $('#f-sub').textContent = cwd + (FS.git && FS.git.branch ? ' · ' + FS.git.branch : '');
   const n = FS.git && FS.git.files ? FS.git.files.length : 0;
   $('#f-gitn').hidden = !n; $('#f-gitn').textContent = n > 999 ? '999+' : String(n);
+  const ni = FS.uploads && FS.uploads.items ? FS.uploads.items.length : 0;
+  $('#f-imgn').hidden = !ni; $('#f-imgn').textContent = ni > 999 ? '999+' : String(ni);
+  $('#f-tabs [data-ft="img"]').hidden = !imgKinds(s);
+  if (FS.tab === 'img' && !imgKinds(s)) FS.tab = 'tree';
   for (const b of $$('#f-tabs [data-ft]')) b.setAttribute('aria-checked', String(b.dataset.ft === FS.tab));
-  setHTML($('#f-list'), FS.tab === 'git' ? gitHTML() : treeHTML('', 0));
+  setHTML($('#f-list'), FS.tab === 'git' ? gitHTML() : FS.tab === 'img' ? uploadsHTML() : treeHTML('', 0));
+}
+function uploadsHTML() {
+  const u = FS.uploads;
+  if (!u) return '<div class="f-msg"><span class="spinner" aria-hidden="true"></span>' + T('读取中…') + '</div>';
+  if (u.error) return '<div class="f-msg err">' + esc(u.error) + '</div>';
+  if (!u.items.length) return '<div class="f-msg">' + ic('image', 'lg') + '<div><b>' + T('还没有发过图片') + '</b><br>' +
+    T('在输入框旁点图片按钮，或在电脑上直接粘贴截图。图片保存在项目的 .glimpse/uploads 里，不会进 git。') + '</div></div>';
+  const total = u.items.reduce((a, x) => a + (x.size || 0), 0);
+  const sel = FS.imgSel;
+  let html = '<div class="up-bar"><span class="grow">' + T('%a 张 · %b', { a: u.items.length, b: fmtBytes(total) }) + '</span>' +
+    (FS.imgPick ? '<button type="button" class="f-chip danger" data-updel' + (sel.size ? '' : ' disabled') + '>' + ic('trash', 'xs') + T('删除') + (sel.size ? ' ' + sel.size : '') + '</button>' +
+      '<button type="button" class="f-chip" data-uppick>' + T('完成') + '</button>'
+      : '<button type="button" class="f-chip" data-uppick>' + T('选择') + '</button>') + '</div>';
+  let day = '';
+  for (const x of u.items) {
+    const d = dayLabel(x.mtime);
+    if (d !== day) { if (day) html += '</div>'; day = d; html += '<div class="up-day">' + esc(d) + '</div><div class="up-grid">'; }
+    const on = sel.has(x.path);
+    html += '<button type="button" class="up-cell' + (on ? ' on' : '') + '" data-upimg="' + esc(x.path) + '" aria-pressed="' + on + '" aria-label="' + esc(fsName(x.path)) + '">' +
+      '<span class="up-th" data-imgview-th="' + esc(x.path) + '">' + thumbImg(x.path) + '</span>' +
+      (FS.imgPick ? '<span class="up-chk">' + (on ? ic('check', 'xs') : '') + '</span>' : '') +
+      '<span class="up-meta">' + esc(hhmm(x.mtime)) + ' · ' + esc(fsSize(x.size)) + '</span></button>';
+  }
+  return html + '</div>';
+}
+function dayLabel(t) {
+  const d = new Date(t * 1000), n = new Date();
+  const same = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  if (same(d, n)) return T('今天');
+  const y = new Date(n); y.setDate(n.getDate() - 1);
+  if (same(d, y)) return T('昨天');
+  return d.toLocaleDateString(LANG === 'en' ? 'en-US' : 'zh-CN', { month: 'long', day: 'numeric', year: d.getFullYear() === n.getFullYear() ? undefined : 'numeric' });
 }
 function treeHTML(path, depth) {
   const d = FS.dirs[path];
@@ -1928,7 +1977,20 @@ $('#fpane').addEventListener('click', (e) => {
   if (t.id === 'f-back') { edLeave().then((ok) => { if (ok) { FS.file = null; renderFiles(); } }); return; }
   if (t.id === 'f-refresh') { fsRefresh(false); return; }
   if (t.id === 'f-new') { fnewOpen(); return; }
-  if (t.dataset.ft) { FS.tab = t.dataset.ft; renderFiles(); return; }
+  if (t.dataset.ft) { FS.tab = t.dataset.ft; if (FS.tab === 'img') fsSend('uploads'); renderFiles(); return; }
+  if (t.dataset.uppick != null) { FS.imgPick = !FS.imgPick; FS.imgSel.clear(); renderFiles(); return; }
+  if (t.dataset.updel != null) {
+    const paths = [...FS.imgSel]; if (!paths.length) return;
+    confirmSheet(T('删除 %a 张图片？', { a: paths.length }), T('文件会从项目的 .glimpse/uploads 里删掉；对话里会显示「已删除」。'), T('删除'), null, 'danger')
+      .then((yes) => { if (yes) { FS.imgPick = false; imgDelete(paths); } });
+    return;
+  }
+  if (t.dataset.upimg != null) {
+    const p = t.dataset.upimg;
+    if (FS.imgPick) { if (FS.imgSel.has(p)) FS.imgSel.delete(p); else FS.imgSel.add(p); renderFiles(); }
+    else imgView(p);
+    return;
+  }
   if (t.dataset.dir != null) {
     const p = t.dataset.dir;
     if (FS.open.has(p)) FS.open.delete(p);
@@ -2226,7 +2288,8 @@ function chatItemEl(it, el) {
   el = el || document.createElement('div');
   el.className = 'msg ' + it.role + (it.error ? ' err' : '');
   if (it.role === 'user') {
-    setHTML(el, mdInline(it.text).replace(/\n/g, '<br>') + '<span class="ts">' + hhmm(it.ts) + '</span>');
+    el.classList.toggle('has-imgs', !!(it.images && it.images.length));
+    setHTML(el, imgStrip(it.images) + (it.text ? mdInline(it.text).replace(/\n/g, '<br>') : '') + '<span class="ts">' + hhmm(it.ts) + '</span>');
   } else if (it.role === 'assistant') {
     el.classList.add('md');
     setHTML(el, md(it.text) + '<span class="ts">' + hhmm(it.ts) + '</span>');
@@ -2261,7 +2324,12 @@ function addChat(items, initial) {
     if (old && old !== el) old.replaceWith(el);
     else if (!old) box.insertBefore(el, live || null);
     v.items.set(it.seq, el);
+    el._it = it;
     v.chatNext = Math.max(v.chatNext || 0, it.seq + 1);
+    if (it.role === 'user' && it.images && it.images.length) {
+      const i = SENT.findIndex((x) => x.m === v.m && x.sid === v.sid);
+      if (i >= 0) { for (const u of SENT[i].previews) URL.revokeObjectURL(u); SENT.splice(i, 1); renderOutbox(); }
+    }
   }
   chatEmptyState();
   if (stick) box.scrollTop = box.scrollHeight;
@@ -2347,9 +2415,17 @@ function diffHTML(t) {
     return e;
   }).join('\n');
 }
+function composerHint() {
+  // the "Other" answer of a codex question only while that question is open, in the session where it was chosen
+  const v = S.view; const s = v && session(v.m, v.sid);
+  if (v && v.qOther && !(s && s.question && s.question.codex)) v.qOther = false;
+  const want = v && v.qOther ? T('输入你的回答，发送后提交给 Codex') : T('发送消息到该会话');
+  const input = $('#input'); if (input.placeholder !== want) input.placeholder = want;
+}
 function renderCard() {
   const host = $('#v-card'); const v = S.view;
   const s = v && session(v.m, v.sid);
+  composerHint();
   let sig = ''; let html = '';
   if (s && (s.pending || s.question) && $('#view').classList.contains('files-only')) {
     // the files tab on a phone: a one-line reminder instead of the full card (it would cover the list)
@@ -2436,8 +2512,8 @@ function renderCard() {
   for (const b of $$('[data-q]', host)) b.onclick = () => {
     if (s.question && s.question.codex) {
       // codex async question: the agent opens it (⇧←) and picks the option; "Other" answers with the typed text
-      if (b.dataset.q === 'other') { v.qOther = true; $('#input').placeholder = T('输入你的回答，发送后提交给 Codex'); $('#input').focus(); return; }
-      $('#input').placeholder = T('发送消息到该会话'); v.qOther = false;
+      if (b.dataset.q === 'other') { v.qOther = true; composerHint(); $('#input').focus(); return; }
+      v.qOther = false; composerHint();
       if (!send({ op: 'answer', m: v.m, sid: v.sid, index: +b.dataset.q - 1 })) { toast(T('未连接'), T('稍后再试'), null, 'error'); return; }
       v.cardSig = null; host.innerHTML = '';
       return;
@@ -2549,12 +2625,47 @@ function skillPicked(k) {
   autoGrow(); draftSave(); inp.focus({ preventScroll: true });
   inp.setSelectionRange(inp.value.length, inp.value.length); inp.scrollTop = inp.scrollHeight;
 }
+// the + by the message box: a tap fans out 命令 / 技能 / 图片 along an arc above it; picking one closes the fan
+function plusItems() { return $$('#plus-fan .fan-it').filter((b) => !b.hidden); }
+function plusOpen(on) {
+  const plus = $('#plus'); const btn = $('#btn-plus');
+  const items = plusItems();
+  if (on && !items.length) on = false;
+  plus.classList.toggle('open', !!on); btn.setAttribute('aria-expanded', String(!!on));
+  $('#view').classList.toggle('fanning', !!on);
+  // a gentle arc rising from the +: the last item (图片) nearest, each step 58px up and bowing a little to the right,
+  // so every button keeps its label beside it and nothing leaves the screen
+  const n = items.length;
+  items.forEach((b, i) => {
+    const k = n - 1 - i;                                  // 0 = nearest the +
+    const t = n === 1 ? 1 : (k + 1) / n;
+    b.style.setProperty('--fx', Math.round(4 + 22 * Math.sin(t * Math.PI / 2)) + 'px');
+    b.style.setProperty('--fy', -(62 + k * 58) + 'px');
+    b.style.setProperty('--fd', (on ? k * 35 : (n - 1 - k) * 25) + 'ms');
+    b.tabIndex = on ? 0 : -1;
+  });
+  if (on) { slashOpen(false); skillPopOpen(false); }
+}
+function plusSync() {
+  // the + shows when any of its items applies; with one it would still be a tap more, but keeps the layout stable
+  const any = plusItems().length > 0;
+  $('#plus').hidden = !any;
+  if (!any) plusOpen(false);
+  $('#btn-plus').classList.toggle('on', !$('#slash-pop').hidden || !$('#skill-pop').hidden);
+}
+$('#btn-plus').addEventListener('mousedown', (e) => e.preventDefault());
+$('#btn-plus').onclick = () => {
+  if (!$('#slash-pop').hidden || !$('#skill-pop').hidden) { slashOpen(false); skillPopOpen(false); plusSync(); return; }
+  plusOpen(!$('#plus').classList.contains('open'));
+};
+document.addEventListener('click', (e) => { if ($('#plus').classList.contains('open') && !e.target.closest('#plus')) plusOpen(false); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('#plus').classList.contains('open')) { plusOpen(false); $('#btn-plus').focus(); } });
 $('#btn-skill').addEventListener('mousedown', (e) => e.preventDefault());
-$('#btn-skill').onclick = () => skillPopOpen($('#skill-pop').hidden);
+$('#btn-skill').onclick = () => { plusOpen(false); skillPopOpen($('#skill-pop').hidden); plusSync(); };
 $('#btn-slash').addEventListener('mousedown', (e) => e.preventDefault());
-$('#btn-slash').onclick = () => slashOpen($('#slash-pop').hidden);
-document.addEventListener('click', (e) => { if (!$('#slash-pop').hidden && !e.target.closest('#slash-pop, #btn-slash')) slashOpen(false); });
-document.addEventListener('click', (e) => { if (!$('#skill-pop').hidden && !e.target.closest('#skill-pop, #btn-skill, [data-act="skill-all"]')) skillPopOpen(false); });
+$('#btn-slash').onclick = () => { plusOpen(false); slashOpen($('#slash-pop').hidden); plusSync(); };
+document.addEventListener('click', (e) => { if (!$('#slash-pop').hidden && !e.target.closest('#slash-pop, #btn-slash, #btn-plus')) { slashOpen(false); plusSync(); } });
+document.addEventListener('click', (e) => { if (!$('#skill-pop').hidden && !e.target.closest('#skill-pop, #btn-skill, #btn-plus, [data-act="skill-all"]')) { skillPopOpen(false); plusSync(); } });
 
 // ------------------------------------------------------------------ input: quick keys + composer
 // ---- quick keys: user-configurable bar (Settings → 快捷键). Built-ins by id, plus custom keys {label, send}.
@@ -2634,9 +2745,86 @@ document.addEventListener('paste', (e) => {
   if (t) { e.preventDefault(); sendPaste(t); }
 });
 const input = $('#input');
+// ---- images in a message: picked (phone: photos / camera), pasted (Cmd/Ctrl+V of a screenshot) or dropped. Each is
+// scaled to at most IMG_EDGE px and re-encoded in the page, then sent with the text; the agent writes it into the
+// project (.glimpse/uploads) and pastes its path, which Claude Code / Codex / agy turn into an image attachment.
+const IMG = { items: [], seq: 0 };            // [{id, data (base64), url (object URL), w, h, bytes}] of the open session
+const IMG_EDGE = 2000, IMG_MAX = 10, IMG_JPEG_Q = 0.86;
+function imgKinds(s) { return !!s && (s.kind === 'claude' || s.kind === 'codex' || s.kind === 'gemini'); }
+function imgB64(blob) {
+  return new Promise((ok, bad) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1] || ''); r.onerror = bad; r.readAsDataURL(blob); });
+}
+async function imgPrepare(file) {
+  // decode, scale the long edge down to IMG_EDGE, keep PNG for screenshots that stay small, JPEG otherwise
+  const bmp = await createImageBitmap(file).catch(() => null);
+  if (!bmp) throw new Error(T('无法读取这张图片'));
+  const k = Math.min(1, IMG_EDGE / Math.max(bmp.width, bmp.height));
+  const w = Math.max(1, Math.round(bmp.width * k)), h = Math.max(1, Math.round(bmp.height * k));
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, w, h);           // a transparent PNG must not turn black as a JPEG
+  g.drawImage(bmp, 0, 0, w, h); if (bmp.close) bmp.close();
+  const enc2 = (type, q) => new Promise((ok) => cv.toBlob(ok, type, q));
+  let blob = file.type === 'image/png' && k === 1 && file.size < 1.5 * 1024 * 1024 ? file : await enc2('image/jpeg', IMG_JPEG_Q);
+  if (file.type === 'image/png' && blob !== file) {
+    const png = await enc2('image/png');
+    if (png && png.size < blob.size * 1.2) blob = png;   // screenshots with text: PNG keeps them sharp at a similar size
+  }
+  return { data: await imgB64(blob), url: URL.createObjectURL(blob), w, h, bytes: blob.size };
+}
+async function imgAdd(files) {
+  const v = S.view; const s = v && session(v.m, v.sid);
+  if (!imgKinds(s)) { toast(T('这个会话不能发图片'), '', null, 'error'); return; }
+  const list = [...files].filter((f) => f && /^image\//.test(f.type || '') || /\.(png|jpe?g|gif|webp|heic|heif)$/i.test((f && f.name) || ''));
+  if (!list.length) return;
+  for (const f of list) {
+    if (IMG.items.length >= IMG_MAX) { toast(T('一次最多 %a 张图片', { a: IMG_MAX }), '', null, 'error'); break; }
+    const id = ++IMG.seq;
+    IMG.items.push({ id, loading: true }); renderAttach();
+    try { Object.assign(IMG.items.find((x) => x.id === id) || {}, await imgPrepare(f), { loading: false }); }
+    catch (e) { IMG.items = IMG.items.filter((x) => x.id !== id); toast(T('无法读取这张图片'), (f && f.name) || '', null, 'error'); }
+    renderAttach();
+  }
+  input.focus({ preventScroll: true });
+}
+function imgClear() { for (const x of IMG.items) if (x.url) URL.revokeObjectURL(x.url); IMG.items = []; renderAttach(); }
+function renderAttach() {
+  const host = $('#attach');
+  host.hidden = !IMG.items.length;
+  setHTML(host, IMG.items.map((x) => '<div class="att' + (x.loading ? ' loading' : '') + '">' +
+    (x.loading ? '<span class="spinner" aria-hidden="true"></span>' : '<img alt="" src="' + esc(x.url) + '">') +
+    ('<button type="button" class="att-x" data-attx="' + x.id + '" aria-label="' + T('移除这张图片') + '">') + ic('x', 'xs') + '</button></div>').join(''));
+  autoGrow();
+}
+$('#attach').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-attx]'); if (!b) return;
+  const x = IMG.items.find((i) => i.id === +b.dataset.attx); if (x && x.url) URL.revokeObjectURL(x.url);
+  IMG.items = IMG.items.filter((i) => i.id !== +b.dataset.attx); renderAttach();
+});
+$('#btn-img').onclick = () => { plusOpen(false); $('#img-file').click(); };
+$('#img-file').addEventListener('change', (e) => { imgAdd(e.target.files || []); e.target.value = ''; });
+input.addEventListener('paste', (e) => {
+  // a screenshot on the clipboard: attach it; text pastes as usual
+  const files = [...((e.clipboardData && e.clipboardData.items) || [])].filter((i) => i.kind === 'file' && /^image\//.test(i.type)).map((i) => i.getAsFile()).filter(Boolean);
+  if (!files.length) return;
+  e.preventDefault(); imgAdd(files);
+});
+for (const host of [$('#chat'), $('#composer'), $('#attach')]) {
+  host.addEventListener('dragover', (e) => {
+    if (!S.view || ![...((e.dataTransfer && e.dataTransfer.types) || [])].includes('Files')) return;
+    e.preventDefault(); $('#view').classList.add('dropping');
+  });
+  host.addEventListener('dragleave', (e) => { if (!e.relatedTarget || !$('#view').contains(e.relatedTarget)) $('#view').classList.remove('dropping'); });
+  host.addEventListener('drop', (e) => {
+    $('#view').classList.remove('dropping');
+    const files = (e.dataTransfer && e.dataTransfer.files) || [];
+    if (!files.length) return;
+    e.preventDefault(); imgAdd(files);
+  });
+}
 function autoGrow() {
   input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 140) + 'px';
-  const has = !!input.value.trim(); const btn = $('#btn-send');
+  const has = !!input.value.trim() || IMG.items.some((x) => !x.loading); const btn = $('#btn-send');
   btn.classList.toggle('enter', !has);
   btn.setAttribute('aria-label', has ? T('发送') : T('发送回车'));
   $('use', btn).setAttribute('href', has ? '#i-send' : '#i-return');
@@ -2646,18 +2834,21 @@ $('#composer').addEventListener('submit', (e) => {
   e.preventDefault();
   const v = S.view; if (!v) return;
   const text = input.value;
-  if (!text.trim()) { sendBytes(enc.encode('\r')); return; }
+  if (IMG.items.some((x) => x.loading)) { toast(T('图片还在处理'), T('稍等一下再发送'), null, 'info'); return; }
+  const imgs = IMG.items.filter((x) => x.data);
+  if (!text.trim() && !imgs.length) { sendBytes(enc.encode('\r')); return; }
   const s = session(v.m, v.sid);
   if (v.qOther && s && s.question && s.question.codex) {
     // "Other" on a codex question: the typed text is its answer (codex: the Other number, the text, Enter)
-    v.qOther = false; input.placeholder = T('发送消息到该会话');
+    v.qOther = false; composerHint();
     if (!send({ op: 'answer', m: v.m, sid: v.sid, text })) { toast(T('未连接'), T('稍后再试'), null, 'error'); return; }
     v.cardSig = null; $('#v-card').innerHTML = '';
     input.value = ''; autoGrow(); draftSave();
     return;
   }
   const o = { op: 'text', m: v.m, sid: v.sid, text };
-  if (wsConfirmed()) send(o);
+  if (imgs.length) { o.images = imgs.map((x) => ({ data: x.data })); o.previews = imgs.map((x) => x.url); IMG.items = []; renderAttach(); }
+  if (wsConfirmed()) sendText(o);
   else {
     // socket not confirmed (e.g. just resumed from background): queue, probe, send after the next pong / open
     S.outbox.push(o); renderOutbox();
@@ -2669,11 +2860,76 @@ $('#composer').addEventListener('submit', (e) => {
 function renderOutbox() {
   const box = $('#chat'); let el = $('.outbox', box);
   const v = S.view;
-  const mine = v ? S.outbox.filter((o) => o.m === v.m && o.sid === v.sid) : [];
+  for (let i = SENT.length - 1; i >= 0; i--) if (Date.now() - SENT[i].ts > 120000) SENT.splice(i, 1);   // never shown: drop
+  const mine = v ? S.outbox.concat(SENT).filter((o) => o.m === v.m && o.sid === v.sid) : [];
   if (!mine.length) { if (el) el.remove(); return; }
   if (!el) { el = document.createElement('div'); el.className = 'outbox'; }
   box.insertBefore(el, $('.livebox', box));
-  setHTML(el, mine.map((o) => '<div class="msg user pending">' + mdInline(o.text).replace(/\n/g, '<br>') + ('<span class="ts"><span class="spinner" aria-hidden="true"></span>' + T('发送中…') + '</span></div>')).join(''));
+  setHTML(el, mine.map((o) => '<div class="msg user pending">' + imgStrip(o.previews || [], true) + mdInline(o.text).replace(/\n/g, '<br>') +
+    ('<span class="ts"><span class="spinner" aria-hidden="true"></span>' + T('发送中…') + '</span></div>')).join(''));
+}
+// uploaded images by path: data URLs fetched once per session (op fs thumb), shared by the chat and the files tab
+const THUMB = { key: null, data: {}, want: new Set(), gone: new Set() };
+function thumbKey() { const v = S.view; return v ? v.m + '/' + v.sid : null; }
+function thumbImg(path) {
+  if (THUMB.key !== thumbKey()) { THUMB.key = thumbKey(); THUMB.data = {}; THUMB.want.clear(); THUMB.gone.clear(); }
+  if (THUMB.gone.has(path)) return '<span class="mi-gone">' + ic('image', 'sm') + '<small>' + T('已删除') + '</small></span>';
+  const d = THUMB.data[path];
+  if (d) return '<img alt="" src="' + d + '">';
+  if (!THUMB.want.has(path)) { THUMB.want.add(path); fsSend('thumb', path); }
+  return '<span class="spinner" aria-hidden="true"></span>';
+}
+function onThumb(m) {
+  if (THUMB.key !== thumbKey()) return;
+  THUMB.want.delete(m.path);
+  if (m.error) THUMB.gone.add(m.path);
+  else if (/^image\/(png|jpeg|gif|webp)$/.test(m.mime || '') && /^[A-Za-z0-9+/=]*$/.test(m.data || '')) THUMB.data[m.path] = 'data:' + m.mime + ';base64,' + m.data;
+  // redraw whatever shows this image: chat rows, the files tab, the viewer
+  const v = S.view; if (!v) return;
+  for (const b of $$('[data-imgview="' + CSS.escape(m.path) + '"]')) b.innerHTML = thumbImg(m.path);
+  if (FS.tab === 'img') renderFiles();
+  if (IMGV.path === m.path) imgViewRender();
+}
+// the viewer: the image large, with quote (put the path in the box), jump to its message, copy path, delete
+const IMGV = { path: null };
+function imgView(path) { IMGV.path = path; imgViewRender(); openSheet($('#dlg-img')); }
+function imgViewRender() {
+  const p = IMGV.path; if (!p) return;
+  $('#img-v-title').textContent = fsName(p);
+  const d = THUMB.data[p];
+  setHTML($('#img-v-body'), THUMB.gone.has(p) ? '<div class="f-msg">' + ic('image', 'lg') + '<div>' + T('图片已删除') + '</div></div>'
+    : d ? '<img alt="" src="' + d + '">' : (thumbImg(p), '<div class="f-msg"><span class="spinner" aria-hidden="true"></span></div>'));
+  const it = imgMessage(p);
+  $('#img-v-jump').hidden = !it;
+  $('#img-v-sub').textContent = it ? T('随消息发送：') + (it.text || '').replace(/\s+/g, ' ').slice(0, 40) : (fsDir(p) || '');
+}
+function imgMessage(path) {
+  const v = S.view; if (!v) return null;
+  for (const el of v.items.values()) if (el._it && el._it.images && el._it.images.includes(path)) return el._it;
+  return null;
+}
+$('#img-v-ref').onclick = () => { const p = IMGV.path; closeSheet($('#dlg-img')); if (p) fsRef(p); };
+$('#img-v-copy').onclick = () => { if (IMGV.path) copyText(IMGV.path, T('路径')); };
+$('#img-v-jump').onclick = () => {
+  const it = IMGV.path && imgMessage(IMGV.path); closeSheet($('#dlg-img'));
+  const el = it && S.view && S.view.items.get(it.seq); if (!el) return;
+  setMode('chat'); el.scrollIntoView({ block: 'center' }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1400);
+};
+$('#img-v-del').onclick = async () => {
+  const p = IMGV.path; if (!p) return;
+  if (!await confirmSheet(T('删除这张图片？'), T('文件会从项目的 .glimpse/uploads 里删掉；对话里会显示「已删除」。'), T('删除'), null, 'danger')) return;
+  closeSheet($('#dlg-img')); imgDelete([p]);
+};
+function imgDelete(paths) {
+  if (!paths.length || !fsSend('upload_rm', '', false, { paths })) { toast(T('未连接'), '', null, 'error'); return; }
+}
+$('#chat').addEventListener('click', (e) => { const b = e.target.closest('[data-imgview]'); if (b) imgView(b.dataset.imgview); });
+// thumbnails of a message: `srcs` are object URLs (local) or uploaded paths, whose image data is fetched (op fs thumb)
+function imgStrip(srcs, local) {
+  if (!srcs || !srcs.length) return '';
+  return '<div class="msg-imgs n' + Math.min(srcs.length, 4) + '">' + srcs.map((x) => local
+    ? '<span class="mi"><img alt="" src="' + esc(x) + '"></span>'
+    : '<button type="button" class="mi" data-imgview="' + esc(x) + '" aria-label="' + T('查看图片') + '">' + thumbImg(x) + '</button>').join('') + '</div>';
 }
 input.addEventListener('keydown', (e) => {
   // hardware keyboard: Enter sends, Shift+Enter newline
@@ -2825,14 +3081,8 @@ function fillNew() {
 function fillNewDeps() {
   const mc = S.byId[$('#new-machine').value]; const kind = newKind();
   const ai = kind !== 'shell';
-  const geminiKeys = S.keys.filter((k) => k.kind === 'gemini');
-  const normalKeys = S.keys.filter((k) => k.kind !== 'gemini');
-  // gemini kind requires a gemini key; other ai kinds require any key
-  if (kind === 'gemini') {
-    $('#new-key-row').hidden = !geminiKeys.length;
-  } else {
-    $('#new-key-row').hidden = !ai || !S.keys.length;
-  }
+  // keys are for Claude / Codex; Antigravity (agy) signs in with the computer's own Google login
+  $('#new-key-row').hidden = !(kind === 'claude' || kind === 'codex') || !S.keys.length;
   // codex: which platform. Both keep their conversations in ~/.codex; "glimpse" (乐玩云) only adds the relay's provider
   const chRow = $('#new-codex-home-row');
   chRow.hidden = kind !== 'codex';
@@ -2843,18 +3093,9 @@ function fillNewDeps() {
   if (!wf) $('#new-wf').checked = false;
   $('#new-wf-pub-row').hidden = !wf || !$('#new-wf').checked;
   const def = mc && mc.presets && mc.presets[kind] && mc.presets[kind].key;
-  let keyOpts;
-  if (kind === 'gemini') {
-    // Gemini kind: only gemini keys, first one selected by default (no auto-balance option)
-    keyOpts = geminiKeys.map((k) => '<option value="' + esc(k.name) + '">' + esc(k.name) + (keyUsageText(k) ? '  ·  ' + esc(keyUsageText(k)) : '') + '</option>').join('');
-    if (!keyOpts) keyOpts = '<option value="">' + T('（无 Gemini Key）') + '</option>';
-  } else {
-    const autoLabel = kbState().mode === 'least_used' ? T('自动（用量最低的 Key）') : T('默认') + (def ? T('（') + esc(def) + T('）') : '');
-    keyOpts = '<option value="">' + autoLabel + '</option>';
-    // claude / codex / shell: normal keys only (no gemini)
-    keyOpts += normalKeys.map((k) => '<option value="' + esc(k.name) + '">' + esc(k.name) + (keyUsageText(k) ? '  ·  ' + esc(keyUsageText(k)) : '') + '</option>').join('');
-  }
-  $('#new-key').innerHTML = keyOpts;
+  const autoLabel = kbState().mode === 'least_used' ? T('自动（用量最低的 Key）') : T('默认') + (def ? T('（') + esc(def) + T('）') : '');
+  $('#new-key').innerHTML = '<option value="">' + autoLabel + '</option>' +
+    S.keys.map((k) => '<option value="' + esc(k.name) + '">' + esc(k.name) + (keyUsageText(k) ? '  ·  ' + esc(keyUsageText(k)) : '') + '</option>').join('');
   // banner for gemini kind
   let gBanner = $('#new-gemini-note');
   if (!gBanner) {
@@ -2868,7 +3109,7 @@ function fillNewDeps() {
   }
   if (gBanner) {
     gBanner.hidden = kind !== 'gemini';
-    if (kind === 'gemini') gBanner.innerHTML = ic('info', 'sm') + '<span>' + esc(T('用 Antigravity CLI（agy）运行。选 OAuth Key 会沿用电脑上 agy 的登录状态。')) + '</span>';
+    if (kind === 'gemini') gBanner.innerHTML = ic('info', 'sm') + '<span>' + esc(T('用 Antigravity CLI（agy）运行，沿用这台电脑上 agy 的 Google 登录。')) + '</span>';
   }
   const rec = mc ? recentDirs(mc.id) : [];
   const cwd = $('#new-cwd');
@@ -2877,10 +3118,6 @@ function fillNewDeps() {
   for (const b of $$('#new-recent .rchip')) b.onclick = () => { cwd.value = b.dataset.dir; cwd.dataset.touched = '1'; };
   fillAdv(kind);
 }
-// refresh gemini note when key selection changes
-$('#new-key').addEventListener('change', () => {
-  if ($('#new-key-row') && !$('#new-key-row').hidden) fillNewDeps();
-});
 // state.options = {claude:{models,efforts,modes}, codex:{models,efforts,approvals,sandboxes}} (hub defaults / config.json)
 function opts(kind) {
   const o = (S.options && S.options[kind]) || {};
@@ -3057,7 +3294,7 @@ $('#new-form').addEventListener('submit', (e) => {
   const d = phoneDims();
   $('#new-err').textContent = ''; newBusy(true);
   const msg = { op: 'create', m, kind, cwd, name: $('#new-name').value.trim(), extra: splitArgs($('#new-args').value.trim()),
-    key: fKind !== 'shell' ? ($('#new-key').value || null) : null, cols: d.cols, rows: d.rows };
+    key: fKind === 'claude' || fKind === 'codex' ? ($('#new-key').value || null) : null, cols: d.cols, rows: d.rows };
   // advanced: the hub turns these into --model/--effort/--permission-mode (claude) or -m/-c/-a/-s (codex)
   if (fKind !== 'shell') {
     const ms = $('#new-model-sel').value;
@@ -3105,9 +3342,9 @@ function openRestart() {
   if ($('#dlg-more').open) closeSheet($('#dlg-more'));
   RS.active = false; RS.m = v.m; RS.sid = v.sid;
   const opts = [{ v: '', l: T('保持当前'), d: s.key ? T('继续使用 ') + s.key : T('使用默认配置') }]
-    .concat(S.keys.filter((k) => s.kind === 'gemini' ? k.kind === 'gemini' : k.kind !== 'gemini').map((k) => ({ v: k.name, l: k.name, d: [k.name === s.key ? T('当前使用中') : '', keyUsageText(k)].filter(Boolean).join(' · '),
+    .concat(S.keys.map((k) => ({ v: k.name, l: k.name, d: [k.name === s.key ? T('当前使用中') : '', keyUsageText(k)].filter(Boolean).join(' · '),
       u: k.usage })))
-    .concat(s.kind !== 'gemini' ? [{ v: '__new', l: T('输入新的 Key'), d: T('临时使用或保存到列表') }] : []);
+    .concat([{ v: '__new', l: T('输入新的 Key'), d: T('临时使用或保存到列表') }]);
   $('#rs-keys').innerHTML = opts.map((o, i) => '<label class="cell radio"><input type="radio" name="rskey" value="' + esc(o.v) + '"' + (i === 0 ? ' checked' : '') + '>' +
     '<span class="grow">' + esc(o.l) + (o.d ? '<div class="sub">' + esc(o.d) + '</div>' : '') + keyUsageBars(o.u) + '</span>' + ic('check', 'chk') + '</label>').join('');
   send({ op: 'key_usage' });                       // refresh the numbers while the sheet is open

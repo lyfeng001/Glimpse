@@ -118,15 +118,15 @@ EN = {
     "无效的文件内容": "Invalid file content",
     "无效的操作": "Invalid operation",
     "无效的值: %s": "Invalid value: %s",
+    "这个会话不能发图片": "This session cannot take images",
+    "图片无效：最多 %d 张，每张不超过 10 MB": "Invalid images: at most %d, up to 10 MB each",
+    "Antigravity 会话使用电脑上 agy 的 Google 登录，不用 Key": "Antigravity sessions use the computer's own agy Google login, not a key",
     "这个技能不适用于当前会话类型": "This skill isn't enabled for this kind of session",
     "这个技能只属于另一个会话": "This skill belongs to another session",
     "技能内容不能为空": "A skill needs some content",
     "技能不存在": "No such skill",
     "待办不存在": "No such to-do",
     "机器不存在": "No such machine",
-    "无效的 Key": "Invalid key",
-    "Gemini 会话需要 Gemini Key": "A Gemini session needs a Gemini key",
-    "Gemini Key 不能与其他 Key 互换（协议不同）": "A Gemini key cannot be swapped with other keys (different protocol)",
     "没有名为 %s 的技能": "No skill named %s",
     "会话不存在": "No such session",
     "无效的回答": "Invalid answer",
@@ -171,7 +171,9 @@ def tr(zh, *args):
 CODE_CHECK_EVERY = 10       # s; how often the agent source on disk is checked against what the machines run
 KEY_USAGE_EVERY = 300        # s between key usage lookups (keys.usage_url)
 KEY_USAGE_RETRY = 60         # s; sooner after a lookup that failed for a reason that is not the key's (no network)
-FS_ACTIONS = ("list", "read", "git", "diff", "write", "create", "mkdir")
+FS_ACTIONS = ("list", "read", "git", "diff", "write", "create", "mkdir", "uploads", "upload_rm", "thumb")
+IMAGE_MAX_B64 = 14 * 1024 * 1024     # characters of base64 per image (~10 MB; the page compresses them first)
+IMAGE_COUNT = 10
 FS_TEXT_LIMIT = 2 * 1024 * 1024   # characters in a saved / new file (the agent checks the encoded size too)
 CERT_RETRY = 600             # s between certificate attempts while serving without one
 RELISTEN_EVERY = 15          # s between tries of a listen address that could not be bound at start (Tailscale down)
@@ -846,12 +848,8 @@ class Hub:
         for p in self.cfg["keys"].get("profiles") or []:
             if p.get("name"):
                 k = {"name": p["name"]}
-                if p.get("kind"):
-                    k["kind"] = p["kind"]           # e.g. "gemini" — tells the UI which capabilities apply
-                if p.get("auth"):
-                    k["auth"] = p["auth"]
                 u = self.key_usage.get(p["name"])
-                if u and p.get("kind") != "gemini":
+                if u:
                     k["usage"] = u
                 if p["name"] in self.key_exhausted:
                     k["exhausted"] = self.key_exhausted[p["name"]]
@@ -932,13 +930,8 @@ class Hub:
 
     async def switch_key(self, m, sid, kind, name, cold=False):
         """Give the session another key. True = swapped live, False = restarted + resumed, None = failed.
-        cold: always restart (after a key that failed). Gemini keys cannot be swapped with non-Gemini keys."""
+        cold: always restart (after a key that failed)."""
         old = (m.sessions.get(sid) or {}).get("key")
-        old_prof = C.profile(self.cfg, old or "") or {}
-        new_prof = C.profile(self.cfg, name or "") or {}
-        # block automatic balancer from swapping gemini ↔ non-gemini
-        if old_prof.get("kind") != new_prof.get("kind") and (old_prof.get("kind") == "gemini" or new_prof.get("kind") == "gemini"):
-            return None
         try:
             r = await m.call({"op": "restart", "sid": sid, "env": self.env_for(kind, name), "key": name, "resume": True,
                               "cold": cold}, timeout=30)
@@ -1089,9 +1082,6 @@ class Hub:
                     continue
                 if not p.get("value"):
                     continue
-                if p.get("kind") == "gemini":
-                    # agy handles auth natively; skip funcloud usage lookup for gemini keys
-                    continue
                 u = KB.merge_usage(self.key_usage.get(name), await self.fetch_key_usage(p["value"]))
                 self.key_usage[name] = u
                 self.key_rates.observe(name, u)
@@ -1104,34 +1094,13 @@ class Hub:
             except asyncio.TimeoutError:
                 pass
 
-    async def _fetch_gemini_key_usage(self, profile):
-        """Gemini key usage: not tracked (agy handles auth natively)."""
-        return {}
-
     def env_for(self, kind, key_name):
-        if kind not in ("claude", "codex", "gemini") or not key_name:
+        """A Gemini session has no key: agy signs in with the computer's own Google login (~/.gemini)."""
+        if kind not in ("claude", "codex") or not key_name:
             return None
         p = C.profile(self.cfg, key_name)
         if not p:
             raise ValueError(tr("没有名为 %s 的 Key", key_name))
-        # Native gemini CLI (agy): GEMINI_API_KEY is the swappable var.
-        # HTTPS_PROXY and GEMINI_CLI_TRUST_WORKSPACE are constants included
-        # in every restart so agy always has the proxy and workspace trust.
-        if kind == "gemini" and p.get("kind") == "gemini":
-            # OAuth mode: agy reads token from system keyring, no env var needed
-            if p.get("auth") == "oauth":
-                env = {"GEMINI_CLI_TRUST_WORKSPACE": "true"}
-                if p.get("proxy"):
-                    env["HTTPS_PROXY"] = p["proxy"]
-                    env["HTTP_PROXY"]  = p["proxy"]
-                return env
-            # API key mode: pass key via GEMINI_API_KEY
-            env = {"GEMINI_API_KEY": p.get("value"),
-                   "GEMINI_CLI_TRUST_WORKSPACE": "true"}
-            if p.get("proxy"):
-                env["HTTPS_PROXY"] = p["proxy"]
-                env["HTTP_PROXY"]  = p["proxy"]
-            return env
         return C.key_env(self.cfg, kind, p.get("value"))
 
     # --- machine side
@@ -1215,6 +1184,8 @@ class Hub:
                         "menu": "menu_ok", "answer": "answer_ok"}.get(info.get("op"))
                 if name:
                     p.send({"t": name, "m": m.id, "sid": info.get("sid")})
+                elif info.get("op") == "text" and msg.get("images"):
+                    p.send({"t": "images_sent", "m": m.id, "sid": info.get("sid"), "images": msg["images"]})
                 return
             if t == "history":
                 p.send({"t": "history", "m": m.id, "req": msg.get("req"), "kind": info.get("kind"),
@@ -1391,6 +1362,15 @@ class Hub:
                 fwd = {k: v for k, v in msg.items() if k in ("op", "sid", "d", "text", "cols", "rows", "name")}
                 if op == "text":
                     fwd["text"] = self.expand_skill_commands(m, sid, fwd.get("text"))
+                    imgs = msg.get("images")
+                    if imgs is not None:
+                        if (m.sessions.get(sid) or {}).get("kind") not in ("claude", "codex", "gemini"):
+                            raise ValueError(tr("这个会话不能发图片"))
+                        if not isinstance(imgs, list) or not 0 < len(imgs) <= IMAGE_COUNT or not all(
+                                isinstance(x, dict) and isinstance(x.get("data"), str) and 0 < len(x["data"]) <= IMAGE_MAX_B64
+                                for x in imgs):
+                            raise ValueError(tr("图片无效：最多 %d 张，每张不超过 10 MB", IMAGE_COUNT))
+                        fwd["images"] = [{"data": x["data"]} for x in imgs]
                 self.forward(p, m, fwd)
             elif op == "auto_continue":
                 self.forward(p, m, {"op": "auto_continue", "sid": sid, "on": bool(msg.get("on"))})
@@ -1407,6 +1387,12 @@ class Hub:
                 if not sid or action not in FS_ACTIONS or not isinstance(path, str) or len(path) > 4096:
                     raise ValueError(tr("无效的文件请求"))
                 out = {"op": "fs", "sid": sid, "action": action, "path": path, "force": bool(msg.get("force"))}
+                if action == "upload_rm":
+                    paths = msg.get("paths")
+                    if not isinstance(paths, list) or not 0 < len(paths) <= 500 or \
+                            not all(isinstance(x, str) and 0 < len(x) <= 4096 for x in paths):
+                        raise ValueError(tr("无效的文件请求"))
+                    out["text"] = paths
                 if action in ("write", "create"):
                     text, sig = msg.get("text"), msg.get("sig")
                     if not isinstance(text, str) or len(text) > FS_TEXT_LIMIT or (action == "write" and not
@@ -1722,7 +1708,7 @@ class Hub:
 
     async def create(self, p, m, msg):
         kind = msg.get("kind") if msg.get("kind") in ("claude", "gemini", "codex", "shell") else "claude"
-        run_kind = kind  # gemini is now a native kind, no proxy needed
+        run_kind = kind
         preset = self.preset(m, run_kind)
         base = list(preset.get("argv") or ([] if run_kind == "shell" else
                                           (["agy"] if run_kind == "gemini" else [run_kind])))
@@ -1738,12 +1724,8 @@ class Hub:
         if msg.get("workflow") and run_kind != "shell":
             # the project first (layout, git, vault page): the session gets the vault tools when it spawns
             wf = await self.workflow_setup(m, msg.get("cwd") or m.cfg.get("default_cwd") or "", bool(msg.get("publish")))
-        key = msg.get("key") or preset.get("key")
-        if kind == "gemini" and key:
-            profile = C.profile(self.cfg, key) or {}
-            if profile.get("kind") != "gemini":
-                raise ValueError(tr("Gemini 会话需要 Gemini Key"))
-        if run_kind != "shell" and not msg.get("key") and KB.mode_of(self.cfg) == "least_used":
+        key = (msg.get("key") or preset.get("key")) if run_kind in ("claude", "codex") else None
+        if run_kind in ("claude", "codex") and not msg.get("key") and KB.mode_of(self.cfg) == "least_used":
             key = self.best_key() or key       # "默认" = let the balancer choose
         env = self.env_for(run_kind, key) if key else None
         req = {"op": "create", "kind": run_kind, "cwd": msg.get("cwd") or m.cfg.get("default_cwd"),
@@ -1798,30 +1780,23 @@ class Hub:
         kind = s.get("kind")
         env, key = None, None
         nk = msg.get("new_key")
+        if kind == "gemini" and (nk or msg.get("key")):
+            raise ValueError(tr("Antigravity 会话使用电脑上 agy 的 Google 登录，不用 Key"))
         if isinstance(nk, dict) and str(nk.get("value") or "").strip():
-            if kind == "gemini" and not isinstance(nk.get("value"), str):
-                raise ValueError(tr("无效的 Key"))
             value = str(nk["value"]).strip()
             name = str(nk.get("save_as") or "").strip()
             if name:
                 profs = [x for x in self.cfg["keys"].get("profiles") or [] if x.get("name") != name]
-                profs.append({"name": name, "value": value, **({"kind": "gemini"} if kind == "gemini" else {})})
+                profs.append({"name": name, "value": value})
                 self.cfg["keys"]["profiles"] = profs
                 C.save(self.cfg)
                 self.state_dirty.set()
                 env = self.env_for(kind, name)
             else:
                 env = C.key_env(self.cfg, kind, value)
-            if kind == "gemini" and not env:
-                raise ValueError(tr("Gemini 会话需要 Gemini Key"))
             key = name or "自定义"                # (a name, not a message: the same in every language)
         elif msg.get("key"):
             key = msg["key"]
-            # gemini ↔ non-gemini keys cannot back one session: different protocol path
-            new_prof = C.profile(self.cfg, key) or {}
-            old_prof = C.profile(self.cfg, s.get("key") or "") or {}
-            if new_prof.get("kind") != old_prof.get("kind") and (new_prof.get("kind") == "gemini" or old_prof.get("kind") == "gemini"):
-                raise ValueError(tr("Gemini Key 不能与其他 Key 互换（协议不同）"))
             env = self.env_for(kind, key)
         # after a failure (usually the key): restart, a live swap would only take effect after the next message
         cold = env is not None and s.get("status") == "error"
@@ -2230,7 +2205,7 @@ class Hub:
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
         self.bg = [asyncio.ensure_future(self.state_loop()), asyncio.ensure_future(self.config_watch_loop()),
                    asyncio.ensure_future(self.code_watch_loop()), asyncio.ensure_future(self.sched_loop())]
-        if self.cfg["keys"].get("usage_url") or any(p.get("kind") == "gemini" for p in self.cfg["keys"].get("profiles") or []):
+        if self.cfg["keys"].get("usage_url"):
             t = asyncio.ensure_future(self.key_usage_loop())
             t._kul = True
             self.bg.append(t)

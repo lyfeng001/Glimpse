@@ -22,6 +22,7 @@ import time
 
 NAME_MAX = 80
 CONTENT_MAX = 20_000
+KINDS = ("claude", "codex", "gemini")
 
 
 def new_id():
@@ -50,8 +51,8 @@ def check(item, existing_ids=()):
             raise ValueError("a session scope needs the session id")
     visible = item.get("visible_to")
     if not isinstance(visible, list):
-        visible = ["claude", "codex"]
-    visible = [k for k in visible if k in ("claude", "codex")] or ["claude", "codex"]
+        visible = list(KINDS)
+    visible = [k for k in visible if k in KINDS] or list(KINDS)
     sid = item.get("id")
     now = time.time()
     return {

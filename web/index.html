@@ -43,6 +43,7 @@
   <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01"/></symbol>
   <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></symbol>
   <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M5 12.6a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M2 8.8a15 15 0 0 1 20 0M12 20h.01"/></symbol>
+  <symbol id="i-orbit" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><ellipse cx="12" cy="12" rx="10" ry="4.5" transform="rotate(-30 12 12)"/></symbol>
   <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 1v4M15 1v4M9 19v4M15 19v4M1 9h4M1 15h4M19 9h4M19 15h4"/></symbol>
   <symbol id="i-coins" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/></symbol>
   <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M12 14l4-4"/><path d="M3.3 19a10 10 0 1 1 17.4 0"/></symbol>
@@ -204,8 +205,10 @@
       <div id="v-card"></div>
       <div id="keys" class="keys" role="toolbar" aria-label="快捷键"></div>
       <div id="slash-pop" class="slash-pop" role="menu" aria-label="斜杠命令" hidden></div>
+      <div id="skill-pop" class="slash-pop skill-pop" role="menu" aria-label="技能库" hidden></div>
       <form id="composer" class="composer">
         <button type="button" id="btn-slash" class="slash-btn" aria-label="斜杠命令" aria-haspopup="menu" aria-expanded="false" aria-controls="slash-pop">/</button>
+        <button type="button" id="btn-skill" class="slash-btn skill-btn" aria-label="技能库" aria-haspopup="menu" aria-expanded="false" aria-controls="skill-pop" hidden><svg class="ic" aria-hidden="true"><use href="#i-sparkle"/></svg></button>
         <div class="field">
           <label for="input" class="sr">输入指令</label>
           <textarea id="input" rows="1" placeholder="发送消息到该会话" enterkeyhint="send"
@@ -247,7 +250,7 @@
       <div class="g-h" id="new-kind-h">类型</div>
       <div class="choice" role="radiogroup" aria-labelledby="new-kind-h">
         <label><input type="radio" name="kind" value="claude"><svg class="ic" aria-hidden="true"><use href="#i-sparkle"/></svg>Claude Code</label>
-        <label><input type="radio" name="kind" value="gemini"><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg>Gemini</label>
+        <label><input type="radio" name="kind" value="gemini"><svg class="ic" aria-hidden="true"><use href="#i-orbit"/></svg>Antigravity</label>
         <label><input type="radio" name="kind" value="codex"><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg>Codex</label>
         <label><input type="radio" name="kind" value="shell"><svg class="ic" aria-hidden="true"><use href="#i-term"/></svg>Shell</label>
       </div>
@@ -259,6 +262,8 @@
       <div class="group">
         <label class="cell" for="new-machine"><span class="lbl">机器</span><select id="new-machine"></select></label>
         <label class="cell" for="new-key" id="new-key-row"><span class="lbl">Key</span><select id="new-key"></select></label>
+        <label class="cell" for="new-codex-home" id="new-codex-home-row" hidden><span class="lbl">来源</span><select id="new-codex-home">
+          <option value="official">OpenAI 官方</option><option value="glimpse">乐玩云</option></select></label>
         <label class="cell stack" for="new-cwd"><span class="lbl">工作目录</span>
           <input id="new-cwd" class="mono" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" placeholder="~/code/project"></label>
       </div>
@@ -375,6 +380,36 @@
     </div>
   </form>
 </dialog>
+<dialog id="dlg-skill" class="sheet" aria-labelledby="dlg-sk-title">
+  <form id="sk-form" novalidate>
+    <div class="sh-grab" aria-hidden="true"></div>
+    <div class="sh-head">
+      <button type="button" class="txt-btn l" data-close>取消</button>
+      <h2 id="dlg-sk-title">新建技能</h2>
+      <button type="submit" class="txt-btn strong r" id="sk-ok">保存</button>
+    </div>
+    <div class="sh-body">
+      <div class="group">
+        <label class="cell" for="sk-name"><span class="lbl">名称</span><input id="sk-name" placeholder="例如 代码审查规范" maxlength="80" enterkeyhint="next"></label>
+      </div>
+      <div class="g-h">内容（注入时原样发给 AI）</div>
+      <div class="group"><div class="cell stack"><label class="sr" for="sk-content">内容</label>
+        <textarea id="sk-content" rows="9" class="sc-prompt" placeholder="例如：审查这次改动：先找正确性问题，再看边界情况和测试；每条问题给出文件和行号"></textarea>
+        <span class="sk-counter" id="sk-count" aria-live="polite"></span></div></div>
+      <div class="g-h" id="sk-kinds-h">适用于</div>
+      <div class="group" role="group" aria-labelledby="sk-kinds-h">
+        <label class="cell"><span class="grow">Claude Code</span><span class="switch"><input type="checkbox" role="switch" data-sk-kind="claude" checked><i></i></span></label>
+        <label class="cell"><span class="grow">Codex</span><span class="switch"><input type="checkbox" role="switch" data-sk-kind="codex" checked><i></i></span></label>
+        <label class="cell"><span class="grow">Antigravity</span><span class="switch"><input type="checkbox" role="switch" data-sk-kind="gemini" checked><i></i></span></label>
+      </div>
+      <p class="g-f" id="sk-scope-f"></p>
+      <div class="group" style="margin-top:16px" id="sk-del-g">
+        <button type="button" class="cell center danger" id="sk-del">删除这个技能</button>
+      </div>
+      <p id="sk-err" class="sh-err" role="alert"></p>
+    </div>
+  </form>
+</dialog>
 <dialog id="dlg-machine" class="sheet" aria-labelledby="dlg-mc-title">
   <form id="mc-form" novalidate>
     <div class="sh-grab" aria-hidden="true"></div>
@@ -440,6 +475,7 @@
     <div class="group">
       <button type="button" class="cell" id="act-ctl"><span class="cell-ic" style="background:#E8930C" aria-hidden="true"><svg class="ic"><use href="#i-sliders"/></svg></span><span class="grow">模型与模式<div class="sub" id="act-ctl-sub"></div></span><svg class="ic chev" aria-hidden="true"><use href="#i-chev"/></svg></button>
       <button type="button" class="cell" id="act-rename"><span class="cell-ic" aria-hidden="true"><svg class="ic"><use href="#i-pencil"/></svg></span><span class="grow">重命名</span><svg class="ic chev" aria-hidden="true"><use href="#i-chev"/></svg></button>
+      <button type="button" class="cell" id="act-codex-home" hidden><span class="cell-ic" style="background:#10A37F" aria-hidden="true"><svg class="ic"><use href="#i-refresh"/></svg></span><span class="grow">切换来源<div class="sub" id="act-codex-home-sub"></div></span><svg class="ic chev" aria-hidden="true"><use href="#i-chev"/></svg></button>
       <button type="button" class="cell" id="act-restart"><span class="cell-ic" style="background:#8E5CF0" aria-hidden="true"><svg class="ic"><use href="#i-key"/></svg></span><span class="grow">更换 Key 并重启<div class="sub" id="act-restart-sub"></div></span><svg class="ic chev" aria-hidden="true"><use href="#i-chev"/></svg></button>
       <div class="cell" id="act-ac-row"><span class="cell-ic" style="background:#0A84FF" aria-hidden="true"><svg class="ic"><use href="#i-refresh"/></svg></span>
         <span class="grow">临时错误自动继续<div class="sub" id="act-ac-sub">服务器过载、流中断、输出被截断时自动发送“继续”</div></span>
@@ -708,8 +744,11 @@
     <p class="g-f" id="set-mem-f">同一个项目的所有 Claude Code / Codex 会话共享一份长期记忆（AMem）：助手会读取之前的结论，并把确认过的结论存下来。超过存储上限时，会先清理最旧的工具输出。</p>
   </div>
   <div class="spage" data-page="skills" data-title="技能库" hidden>
-    <div class="group" id="set-skills"></div>
-    <p class="g-f">技能是一段文字，点击后可以直接注入到某个会话里作为提示词。全局技能在所有会话里可用；会话技能只绑定一个特定会话。技能不会自动加载，只在你主动点击时注入。</p>
+    <div id="set-skills"></div>
+    <div class="group" style="margin-top:8px">
+      <button type="button" class="cell" id="btn-skill-new"><span class="cell-ic" aria-hidden="true"><svg class="ic"><use href="#i-plus"/></svg></span><span class="grow" style="color:var(--accent-text)">新建技能</span></button>
+    </div>
+    <p class="g-f">技能是一段常用的提示词。在会话输入框旁点书本按钮，选一个技能：内容会放进输入框，可以先改再发；点右边的箭头则直接发送。技能不会自动加载。对会话里的 AI 说“把这个存成技能”，它会自己存进来；说“用某某技能”，它会自己去读。</p>
   </div>
   <div class="spage" data-page="keys2" data-title="Key" hidden>
     <div class="g-h">自动均衡</div>

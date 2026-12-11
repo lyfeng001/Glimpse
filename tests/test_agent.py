@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import pathlib
 import sys
 
 import pytest
@@ -42,10 +43,42 @@ def test_codex_rollout_parsing():
     assert A.parse_codex_line(ev({"type": "task_complete", "error": {"message": "stream closed"}}))[0][0] == "@error"
 
 
+def test_codex_rollout_response_items_are_the_conversation():
+    """codex since 2026-12 records messages only as response items; item_completed then has the tool
+    calls. The chat must show the messages, drop codex's own bookkeeping, and not show a message twice
+    when the rollout records it both ways."""
+    def msg(role, text, phase=None):
+        d = {"type": "response_item", "payload": {"type": "message", "role": role,
+                                                  "content": [{"type": "output_text", "text": text}]}}
+        if phase:
+            d["payload"]["phase"] = phase
+        return d
+    assert A.parse_codex_line(msg("user", "继续")) == [("user", "继续", {})]
+    assert A.parse_codex_line(msg("assistant", "好的", "final_answer")) == [("assistant", "好的", {})]
+    # progress notes are messages too; codex's own injected context is not
+    assert A.parse_codex_line(msg("assistant", "我先看看进度", "commentary")) == [("assistant", "我先看看进度", {})]
+    assert A.parse_codex_line(msg("user", '<codex_internal_context source="goal"> keep going')) == []
+    assert A.parse_codex_line(msg("developer", "<turn_aborted> The previous turn was interrupted")) == []
+    assert A.parse_codex_line(msg("user", "<environment_context>\n  <cwd>/x</cwd>\n</environment_context>")) == []
+    assert A.parse_codex_line(msg("user", "# AGENTS.md instructions for /x\n\n<INSTRUCTIONS>\nbe nice\n</INSTRUCTIONS>")) == []
+    assert A.parse_codex_line(msg("user", "# AGENTS.md instructions 怎么写？"))[0][1] == "# AGENTS.md instructions 怎么写？"
+    # the same message recorded twice in a row (response item, then the item_completed copy) is one row
+    s = A.Session.__new__(A.Session)
+    s._codex_note = None
+    rows = []
+    for d in (msg("assistant", "我先看看进度", "commentary"), msg("assistant", "我先看看进度", "commentary"),
+              msg("assistant", "做完了", "final_answer"),
+              {"type": "event_msg", "payload": {"type": "item_completed", "item": {
+                  "type": "AgentMessage", "content": [{"type": "text", "text": "做完了"}]}}},
+              {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "做完了"}}):
+        rows += s.codex_rows(d)
+    assert [(r, t) for r, t, e in rows] == [("assistant", "我先看看进度"), ("assistant", "做完了"), ("@done", "")]
+
+
 def test_codex_parser_on_real_rollouts():
     """Parse the newest local rollout files (if any) without exceptions."""
     import glob
-    files = sorted(glob.glob(os.path.expanduser("~/.codex/sessions/*/*/*/*.jsonl")))[-5:]
+    files = sorted(glob.glob(os.path.expanduser("~/.codex/sessions/*/*/*/*.jsonl")))[-5:]      # the official app's: read only
     n = 0
     for f in files:
         with open(f) as fh:
@@ -422,6 +455,7 @@ def _user_item(text, t):
 
 
 def test_history_lists_claude_and_codex(tmp_path, monkeypatch):
+    monkeypatch.delenv("GLIMPSE_CODEX_HOME", raising=False); monkeypatch.delenv("CODEX_HOME", raising=False)
     import time
     monkeypatch.setenv("HOME", str(tmp_path))
     A._HIST_CACHE.clear()
@@ -458,6 +492,7 @@ def test_history_lists_claude_and_codex(tmp_path, monkeypatch):
 
 
 def test_usage_today_incremental(tmp_path, monkeypatch):
+    monkeypatch.delenv("GLIMPSE_CODEX_HOME", raising=False); monkeypatch.delenv("CODEX_HOME", raising=False)
     import time
     monkeypatch.setenv("HOME", str(tmp_path))
     t = time.time()
@@ -532,6 +567,7 @@ def test_focus_report_keeps_pending():
 
 
 def test_rollout_matching_requires_start_after_spawn(tmp_path, monkeypatch):
+    monkeypatch.delenv("GLIMPSE_CODEX_HOME", raising=False); monkeypatch.delenv("CODEX_HOME", raising=False)
     import time
     monkeypatch.setenv("HOME", str(tmp_path))
     t = time.time()
@@ -552,6 +588,17 @@ def test_rollout_matching_requires_start_after_spawn(tmp_path, monkeypatch):
     f = _jsonl(od / "rollout-2020-01-02T03-04-05-tid-9.jsonl", [_codex_meta("tid-9", cwd, 0)])
     assert A.find_codex_rollout_by_id("tid-9") == str(f)
     assert A.find_codex_rollout_by_id("*") is None and A.find_codex_rollout_by_id("nope") is None
+    # the session index names the day, so the lookup does not have to scan the whole home
+    idx = tmp_path / ".codex" / "session_index.jsonl"
+    idx.write_text('{"id": "indexed", "updated_at": "2020-01-02T03:04:05.000000Z"}\n')
+    g = _jsonl(od / "rollout-2020-01-02T03-04-05-indexed.jsonl", [_codex_meta("indexed", cwd, 0)])
+    assert A.find_codex_rollout_by_id("indexed") == str(g)
+    # a conversation resumed on a later day outgrows the index: the newer file wins
+    later = tmp_path / ".codex" / "sessions" / "2020" / "02" / "01"
+    h = _jsonl(later / "rollout-2020-02-01T00-00-00-indexed.jsonl", [_codex_meta("indexed", cwd, 0)])
+    os.utime(str(g), (t - 5000, t - 5000))
+    os.utime(str(h), (t, t))
+    assert A.find_codex_rollout_by_id("indexed") == str(h)
     import calendar
     assert A.iso_ts("2026-10-06T12:53:28.5Z") == calendar.timegm((2026, 10, 6, 12, 53, 28)) + 0.5
 
@@ -590,7 +637,8 @@ def test_resumed_codex_imports_history_without_events(tmp_path):
     s = A.Session(d, "s1", "codex", "n", "/y", ["codex"], 80, 24)
     s.spawned_at = t
     s.attach_rollout(str(f), import_history=True)
-    assert len(s.chat) == A.RESUME_IMPORT and s.chat[-1]["text"] == "q249"
+    assert len(s.chat) == A.RESUME_IMPORT and s.chat[-1]["text"] == "old done"
+    assert s.chat[-2]["text"] == "q249"
     assert d.events == [] and s.status == "starting"
     assert s.usage["input"] == 40 and s.agent_session_id == "tid"
     assert s.info()["mode"] == {"model": "gpt-x", "effort": "high", "approval": "on-request",
@@ -636,6 +684,14 @@ class FakeSel:
 
     def modify(self, *a):
         pass
+
+
+@pytest.fixture(autouse=True)
+def _own_codex_home(tmp_path, monkeypatch):
+    """A test that does not set up its own HOME must never reach the real codex homes: the conversation store is
+    an empty dir under tmp_path, Glimpse's config home another."""
+    monkeypatch.setenv("GLIMPSE_CODEX_HOME", str(tmp_path / "glimpse-codex-home"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-official-codex"))
 
 
 def _daemon(tmp_path):
@@ -1010,6 +1066,17 @@ def test_hello_reports_code_id(tmp_path):
     assert sent[-1]["t"] == "hello" and sent[-1]["code"] == A.CODE_ID and len(A.CODE_ID) == 12
 
 
+def test_gemini_preset_argv_is_not_prefixed(tmp_path, monkeypatch):
+    d = _daemon(tmp_path)
+    monkeypatch.setattr(A.Session, "spawn", lambda self, resume=False: setattr(self, "fd", 99) or
+                        setattr(self, "pid", 4242))
+    assert d.create("gemini", str(tmp_path), None, ["agy"], 80, 24).argv == ["agy"]
+    assert d.create("gemini", str(tmp_path), None, ["agy", "--mode", "auto"], 80, 24).argv == \
+        ["agy", "--mode", "auto"]
+    assert d.create("gemini", str(tmp_path), None, ["--mode", "auto"], 80, 24).argv == \
+        ["agy", "--mode", "auto"]
+
+
 def test_delete_sequencing(tmp_path, monkeypatch):
     d = _daemon(tmp_path)
     monkeypatch.setattr(A.Session, "spawn", lambda self, resume=False: setattr(self, "fd", 99) or
@@ -1304,7 +1371,7 @@ CODEX_MODELS_JSON = json.dumps({"models": [
 def test_models_codex_subprocess_and_cache(tmp_path, monkeypatch):
     d = _daemon(tmp_path)
     calls = []
-    monkeypatch.setattr(A, "run_login_shell", lambda cmd, timeout: calls.append(cmd) or "motd\n" + CODEX_MODELS_JSON)
+    monkeypatch.setattr(A, "run_login_shell", lambda cmd, timeout, env_extra=None: calls.append(cmd) or "motd\n" + CODEX_MODELS_JSON)
     d.background = lambda fn: fn()
     out = []
     d.models("codex", ["codex", "-c", "x=1", "--no-daemon", "-p", "prof"], lambda r, e: out.append((r, e)))
@@ -1319,7 +1386,7 @@ def test_models_codex_subprocess_and_cache(tmp_path, monkeypatch):
     d.models("codex", ["codex", "-c", "x=1"], lambda r, e: out.append((r, e)))
     assert len(calls) == 1 and out[-1][0] is r                 # cached
     d.models_cache = {}
-    monkeypatch.setattr(A, "run_login_shell", lambda cmd, timeout: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(A, "run_login_shell", lambda cmd, timeout, env_extra=None: (_ for _ in ()).throw(RuntimeError("boom")))
     d.models("codex", None, lambda r, e: out.append((r, e)))
     d.tick()
     assert out[-1][0] is None and "boom" in out[-1][1] and d.models_cache == {}
@@ -1967,7 +2034,7 @@ def test_daemon_saves_and_restores_live_sessions(tmp_path, monkeypatch):
     calls = []
 
     def fake_create(kind, cwd, name, args, cols, rows, env=None, key=None, resume_id=None, init_cmds=None,
-                    sid=None, overrides=None):
+                    sid=None, overrides=None, codex_use=None):
         calls.append((kind, args, key, env, resume_id, sid, overrides))
         s = A.Session(d2, sid, kind, name, cwd, args, cols, rows)
         d2.sessions[sid] = s
@@ -2198,6 +2265,33 @@ def test_a_missing_program_keeps_the_conversation_id(tmp_path, monkeypatch):
     assert s.agent_session_id is None and again == [False]
 
 
+def test_a_failed_resume_of_a_conversation_on_disk_keeps_it(tmp_path, monkeypatch):
+    # codex on the official platform exits at once when its ChatGPT login times out ("workspace routing discovery
+    # timed out"): the conversation is fine, so it must not be swapped for a new one
+    monkeypatch.setenv("HOME", str(tmp_path)); monkeypatch.delenv("CODEX_HOME", raising=False)
+    import time
+    _rollout_in(tmp_path / ".codex", time.time(), "tid-ok", str(tmp_path))
+    d, s = _session("codex")
+    s.d.sdir = None
+    again = []
+    monkeypatch.setattr(A.Session, "_respawn", lambda self, resume, done: again.append(resume))
+    s.agent_session_id, s.resumed_at, s.fd = "tid-ok", A.now(), 7
+    s.on_exit(1)
+    assert s.agent_session_id == "tid-ok" and again == [] and s.status == "error" and "1" in s.detail
+    # claude: the transcript under ~/.claude/projects
+    d, c = _session("claude")
+    c.d.sdir = None
+    tr_ = tmp_path / ".claude" / "projects" / "-x" / "cid-1.jsonl"
+    tr_.parent.mkdir(parents=True); tr_.write_text("{}\n")
+    c.agent_session_id, c.resumed_at, c.fd = "cid-1", A.now(), 7
+    monkeypatch.setattr(A.Session, "_respawn", lambda self, resume, done: again.append(resume))
+    c.on_exit(1)
+    assert c.agent_session_id == "cid-1" and again == []
+    c.agent_session_id, c.resumed_at, c.fd = "cid-gone", A.now(), 7
+    c.on_exit(1)
+    assert c.agent_session_id is None and again == [False]
+
+
 def test_hot_key_claude_settings_and_swap(tmp_path):
     src = tmp_path / "s.json"
     src.write_text(json.dumps({"env": {"ANTHROPIC_AUTH_TOKEN": "placeholder-old", "ANTHROPIC_BASE_URL": "https://relay"}}))
@@ -2235,3 +2329,535 @@ def test_no_hot_key_without_a_glimpse_key():
     assert s.hot_key_setup(["claude"]) is None and s.key_file is None
     s.env = {"SOMETHING_ELSE": "x"}
     assert s.hot_key_setup(["claude"]) is None
+
+
+
+# ---- one conversation store (~/.codex) for both codex platforms; 乐玩云 only adds its provider config
+RELAY_CFG = ('model = "gpt-x"\nmodel_provider = "relay"\n[model_providers.relay]\nname = "R"\n'
+             'base_url = "https://r.example/v1"\nenv_key = "V_API_KEY"\nwire_api = "responses"\n'
+             '[model_providers.relay.http_headers]\nX-Org = "o"\n')
+
+
+def _homes(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False); monkeypatch.delenv("GLIMPSE_CODEX_HOME", raising=False)
+    import time
+    return time.time(), tmp_path / ".codex", tmp_path / ".glimpse" / "codex-home"
+
+
+def _rollout_in(home, t, tid, cwd, mtime=None, title="fix the bug", provider=None):
+    """A rollout file with a first prompt, in the day directory the agent looks at for `home`."""
+    d = pathlib.Path(A.codex_day_dirs(t, 1, str(home))[0])
+    meta = _codex_meta(tid, cwd, t, **({"model_provider": provider} if provider else {}))
+    f = _jsonl(d / _rollout_name(t, tid), [meta, _user_item(title, t + 1)])
+    if mtime:
+        os.utime(f, (mtime, mtime))
+    return f
+
+
+def test_every_codex_session_keeps_its_conversations_in_one_home(tmp_path, monkeypatch):
+    t, off, gl = _homes(tmp_path, monkeypatch)
+    assert A.codex_home() == str(off) and A.codex_conf_home() == str(gl)
+    # the user's own CODEX_HOME is the store; Glimpse's config home exported by an older session's shell is not
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "custom"))
+    assert A.codex_home() == str(tmp_path / "custom")
+    monkeypatch.setenv("CODEX_HOME", str(gl))
+    assert A.codex_home() == str(off)
+    monkeypatch.setenv("GLIMPSE_CODEX_HOME", str(tmp_path / "elsewhere"))
+    assert A.codex_conf_home() == str(tmp_path / "elsewhere")
+
+
+def test_a_new_relay_config_home_holds_only_a_config(tmp_path, monkeypatch):
+    t, off, gl = _homes(tmp_path, monkeypatch)
+    off.mkdir()
+    (off / "config.toml").write_text('model = "gpt-x"\n')
+    _rollout_in(off, t, "c1", str(tmp_path))
+    assert A.ensure_codex_conf() == str(gl)
+    assert sorted(os.listdir(gl)) == ["config.toml"] and (gl / "config.toml").read_text() == 'model = "gpt-x"\n'
+    assert oct(os.stat(gl / "config.toml").st_mode & 0o777) == "0o600"
+    (gl / "config.toml").write_text(RELAY_CFG)                         # the user points it at the relay
+    A.ensure_codex_conf()
+    assert (gl / "config.toml").read_text() == RELAY_CFG              # never overwritten
+
+
+def test_the_old_full_copy_is_merged_back_once_without_losing_anything(tmp_path, monkeypatch):
+    t, off, gl = _homes(tmp_path, monkeypatch)
+    cwd = str(tmp_path)
+    same_o = _rollout_in(off, t, "same", cwd)
+    _rollout_in(gl, t, "same", cwd)                                   # copied unchanged
+    # went on in the copy after it was made: the shared file is its beginning -> the longer one comes over
+    grew_o, grew_g = _rollout_in(off, t, "grew", cwd), _rollout_in(gl, t, "grew", cwd)
+    with open(grew_g, "a") as f:
+        f.write('{"more": "in the copy"}\n')
+    # went on in the shared home: stays
+    on_o = _rollout_in(off, t, "went-on", cwd)
+    _rollout_in(gl, t, "went-on", cwd)
+    with open(on_o, "a") as f:
+        f.write('{"more": "in the app"}\n')
+    # went on differently in both: the shared home's version stays, the copy is left on disk
+    both_o, both_g = _rollout_in(off, t, "forked", cwd), _rollout_in(gl, t, "forked", cwd)
+    with open(both_o, "a") as f:
+        f.write('{"a": 1}\n')
+    with open(both_g, "a") as f:
+        f.write('{"b": 2}\n')
+    only_g = _rollout_in(gl, t, "only-copy", cwd)                      # started in the copy
+    (off / "history.jsonl").write_text('{"ts":1,"text":"a"}\n')
+    (gl / "history.jsonl").write_text('{"ts":1,"text":"a"}\n{"ts":2,"text":"b"}\n')
+    (gl / A.CODEX_MARKER).write_text("copied\n")
+    before = {p: pathlib.Path(p).read_bytes() for p in (same_o, on_o, both_o)}
+
+    A.merge_codex_store()
+    assert grew_o.read_bytes() == grew_g.read_bytes()
+    assert (off / only_g.relative_to(gl)).read_bytes() == only_g.read_bytes()
+    for p_, data in before.items():
+        assert pathlib.Path(p_).read_bytes() == data
+    assert (off / "history.jsonl").read_text() == '{"ts":1,"text":"a"}\n{"ts":2,"text":"b"}\n'
+    assert both_g.exists() and "1 that went on differently" in (gl / A.CODEX_MERGED).read_text()
+    assert not list(off.rglob("*.glimpse-tmp"))
+    # once: later writes to the copy are not merged again
+    with open(only_g, "a") as f:
+        f.write('{"late": 1}\n')
+    A.merge_codex_store()
+    assert b"late" not in (off / only_g.relative_to(gl)).read_bytes()
+
+
+def test_no_merge_without_an_old_copy(tmp_path, monkeypatch):
+    t, off, gl = _homes(tmp_path, monkeypatch)
+    _rollout_in(gl, t, "x", str(tmp_path))                            # no marker: not a copy made by Glimpse
+    A.merge_codex_store()
+    assert not off.exists() and not (gl / A.CODEX_MERGED).exists()
+
+
+def _spawned(tmp_path, monkeypatch, use, env=None):
+    d = _daemon(tmp_path)
+
+    class Stop(Exception):
+        pass
+    got = {}
+    monkeypatch.setattr(A.pty, "fork", lambda: (0, 0))
+    monkeypatch.setattr(os, "execvpe", lambda f, a, e: got.update(argv=a, env=e) or (_ for _ in ()).throw(Stop()))
+    monkeypatch.setattr(os, "chdir", lambda p: None)
+    monkeypatch.setattr(os, "_exit", lambda c: (_ for _ in ()).throw(Stop()))
+    s = A.Session(d, "dddddd", "codex", "x", str(tmp_path), ["codex"], 80, 24)
+    s.codex_use = use
+    if env:
+        s.env = dict(env)
+    with pytest.raises(Stop):
+        s.spawn(resume=False)
+    return s, got
+
+
+def test_both_platforms_run_in_the_shared_home_and_differ_only_in_config(tmp_path, monkeypatch):
+    t, off, gl = _homes(tmp_path, monkeypatch)
+    off.mkdir()
+    (off / "config.toml").write_text('model = "gpt-x"\n')
+    gl.mkdir(parents=True)
+    (gl / "config.toml").write_text(RELAY_CFG)
+    monkeypatch.setenv("CODEX_HOME", str(gl))                         # the rc files of an older session say this
+    s, got = _spawned(tmp_path, monkeypatch, "official")
+    assert got["env"]["CODEX_HOME"] == str(off) and 'export CODEX_HOME="$GLIMPSE_CODEX_HOME_SET"' in got["argv"][4]
+    assert not any("model_provider" in a for a in got["argv"])        # the store's own config: ChatGPT login
+    # 乐玩云 with the key in the environment: the relay's provider on the command line, env_key and all
+    s, got = _spawned(tmp_path, monkeypatch, "glimpse", {"OTHER": "1", "V_API_KEY": "k"})
+    argv = got["argv"]
+    assert got["env"]["CODEX_HOME"] == str(off)
+    for want in ('model_provider="relay"', 'model_providers.relay.base_url="https://r.example/v1"',
+                 'model_providers.relay.env_key="V_API_KEY"', 'model_providers.relay.http_headers.X-Org="o"'):
+        assert want in argv, want
+    # 乐玩云 with a hot key: the key-file clone of the relay provider, also from Glimpse's config
+    s, got = _spawned(tmp_path, monkeypatch, "glimpse", {"V_API_KEY": "k"})
+    argv = got["argv"]
+    assert got["env"]["CODEX_HOME"] == str(off) and 'model_provider="relay-glimpse"' in argv
+    assert 'model_providers.relay-glimpse.base_url="https://r.example/v1"' in argv
+    assert not any("relay-glimpse.env_key" in a for a in argv) and "V_API_KEY" not in got["env"]
+    # the preset steering providers itself is left alone
+    assert A.codex_relay_args(["codex", "-c", "model_provider=x"], str(gl)) == []
+    # a relay session never loads the store's ChatGPT login (it made codex call chatgpt.com before every turn);
+    # the official platform does
+    assert 'cli_auth_credentials_store="ephemeral"' in argv
+    s, got = _spawned(tmp_path, monkeypatch, "official")
+    assert not any("cli_auth_credentials_store" in a for a in got["argv"])
+
+
+def _bound_session(tmp_path, monkeypatch, tid, provider, use, env=None):
+    """Spawn a resumed codex session whose conversation is bound to `provider`; returns (session, argv, env)."""
+    t, off, gl = _homes(tmp_path, monkeypatch)
+    off.mkdir(exist_ok=True)
+    (off / "config.toml").write_text('model = "gpt-x"\n')
+    gl.mkdir(parents=True, exist_ok=True)
+    (gl / "config.toml").write_text(RELAY_CFG)
+    if provider:
+        _rollout_in(off, t, tid, str(tmp_path), provider=provider)
+    d = _daemon(tmp_path)
+
+    class Stop(Exception):
+        pass
+    got = {}
+    monkeypatch.setattr(A.pty, "fork", lambda: (0, 0))
+    monkeypatch.setattr(os, "execvpe", lambda f, a, e: got.update(argv=a, env=e) or (_ for _ in ()).throw(Stop()))
+    monkeypatch.setattr(os, "chdir", lambda p: None)
+    monkeypatch.setattr(os, "_exit", lambda c: (_ for _ in ()).throw(Stop()))
+    s = A.Session(d, "dddddd", "codex", "x", str(tmp_path), ["codex"], 80, 24)
+    s.codex_use, s.agent_session_id = use, tid
+    if env:
+        s.env = dict(env)
+    with pytest.raises(Stop):
+        s.spawn(resume=True)
+    return s, got["argv"], got["env"]
+
+
+def test_a_resumed_conversation_runs_under_the_provider_id_it_is_bound_to(tmp_path, monkeypatch):
+    # codex refuses another id ("Cannot change this thread's model provider") and an undefined one ("no longer
+    # configured"): a thread started with the hot-key clone must get the relay under that same name, key or not
+    s, argv, env = _bound_session(tmp_path, monkeypatch, "t-hot", "relay-glimpse", "glimpse")
+    assert 'model_provider="relay-glimpse"' in argv and 'model_providers.relay-glimpse.env_key="V_API_KEY"' in argv
+    assert 'model_provider="relay"' not in argv and argv[-2:] == ["resume", "t-hot"]
+    # a thread started before hot keys existed (id "relay"), now with a hot key: the key-file clone under "relay"
+    s, argv, env = _bound_session(tmp_path, monkeypatch, "t-old", "relay", "glimpse", {"V_API_KEY": "k"})
+    assert 'model_provider="relay"' in argv and 'model_providers.relay.auth.command="/bin/cat"' in argv
+    assert not any(".env_key=" in a for a in argv) and "V_API_KEY" not in env
+    # a new conversation (nothing to resume) keeps the usual names
+    s, argv, env = _bound_session(tmp_path, monkeypatch, "t-none", None, "glimpse")
+    assert s.codex_bound is None and 'model_provider="relay"' in argv
+
+
+def test_the_bound_provider_comes_from_codex_thread_database_first(tmp_path, monkeypatch):
+    # flowmatchingnoise: started as "funcloud" (session_meta), continued with the hot-key clone; codex's threads
+    # table says "funcloud-glimpse" and checks the resume against that
+    import sqlite3, time
+    t, off, gl = _homes(tmp_path, monkeypatch)
+    _rollout_in(off, time.time(), "t-db", str(tmp_path), provider="relay")
+    assert A.codex_thread_provider("t-db") == "relay"                  # no database: the rollout
+    db = sqlite3.connect(str(off / "state_5.sqlite"))
+    db.execute("create table threads (id text primary key, model_provider text)")
+    db.execute("insert into threads values ('t-db', 'relay-glimpse'), ('t-bad', 'x y')")
+    db.commit(); db.close()
+    assert A.codex_thread_provider("t-db") == "relay-glimpse"
+    assert A.codex_thread_provider("t-bad") is None and A.codex_thread_provider("../x") is None
+    (off / "state_4.sqlite").write_text("not a database")              # an older, broken one is ignored
+    assert A.codex_thread_provider("t-db") == "relay-glimpse"
+
+
+def test_a_relay_conversation_moves_to_the_official_platform_under_its_own_id(tmp_path, monkeypatch):
+    s, argv, env = _bound_session(tmp_path, monkeypatch, "t-r", "relay-glimpse", "official", {"V_API_KEY": "k"})
+    # that id becomes the ChatGPT-login provider; nothing of the relay (its address, its key file) comes along
+    for want in ('model_provider="relay-glimpse"', 'model_providers.relay-glimpse.requires_openai_auth=true',
+                 'model_providers.relay-glimpse.base_url="https://chatgpt.com/backend-api/codex"'):
+        assert want in argv, want
+    assert not any("r.example" in a or "auth.command" in a for a in argv) and s.key_file is None
+    # a conversation of the official platform itself (built-in id) gets no provider args at all
+    s, argv, env = _bound_session(tmp_path, monkeypatch, "t-o", "openai", "official")
+    assert not any("model_provider" in a for a in argv)
+
+
+def test_an_official_conversation_cannot_move_to_the_relay(tmp_path, monkeypatch):
+    # built-in ids cannot be redefined, so codex would refuse it: continued on the official platform, and said so
+    s, argv, env = _bound_session(tmp_path, monkeypatch, "t-o", "openai", "glimpse", {"V_API_KEY": "k"})
+    assert s.codex_use == "official" and not any("model_provider" in a for a in argv)
+    assert "Codex 不允许换到乐玩云" in s.chat[-1]["text"] and s.key_file is None
+    # the switch op refuses it up front and leaves the session alone
+    d = s.d
+    d.sessions[s.sid] = s
+    sent = []
+    d.send = lambda c, obj: sent.append(obj)
+    monkeypatch.setattr(d, "kill", lambda ss: sent.append("killed"))
+    d.handle(None, {"op": "restart", "sid": s.sid, "req": 1, "resume": True, "codex_home": "glimpse"})
+    assert sent and sent[-1]["t"] == "error" and "不允许" in sent[-1]["msg"] and s.codex_use == "official"
+
+
+SCUTIL = """<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : *.local
+    2 : bad host;rm
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 192.168.39.105
+  HTTPSEnable : 1
+  HTTPSPort : 7891
+  HTTPSProxy : 192.168.39.105
+  SOCKSEnable : 1
+  SOCKSPort : 7890
+  SOCKSProxy : 192.168.39.105
+}"""
+
+
+def test_system_proxy_becomes_proxy_env(monkeypatch):
+    monkeypatch.setattr(A.sys, "platform", "darwin")
+    env = A.system_proxy_env(lambda: SCUTIL)
+    assert env["HTTPS_PROXY"] == "http://192.168.39.105:7891" and env["HTTP_PROXY"] == "http://192.168.39.105:7890"
+    assert env["NO_PROXY"].split(",") == ["127.0.0.1", "localhost", "::1", ".local"]
+    # SOCKS only, nothing on, junk, or not macOS: nothing
+    socks = "\n".join(l for l in SCUTIL.splitlines() if "HTTP" not in l)
+    assert A.system_proxy_env(lambda: socks) == {} and A.system_proxy_env(lambda: "") == {}
+    assert A.system_proxy_env(lambda: SCUTIL.replace("192.168.39.105", "x y")) == {}
+    monkeypatch.setattr(A.sys, "platform", "linux")
+    assert A.system_proxy_env(lambda: SCUTIL) == {}
+
+
+def test_official_codex_gets_the_system_proxy_and_the_relay_does_not(tmp_path, monkeypatch):
+    t, off, gl = _homes(tmp_path, monkeypatch)
+    off.mkdir(); gl.mkdir(parents=True)
+    (gl / "config.toml").write_text(RELAY_CFG)
+    for v in A.PROXY_VARS:
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setattr(A, "system_proxy_env", lambda run=None: {"HTTPS_PROXY": "http://p:1", "HTTP_PROXY": "http://p:1"})
+    s, got = _spawned(tmp_path, monkeypatch, "official")
+    assert got["env"]["HTTPS_PROXY"] == "http://p:1"
+    s, got = _spawned(tmp_path, monkeypatch, "glimpse")
+    assert "HTTPS_PROXY" not in got["env"]
+    # a proxy the user set in the environment wins
+    monkeypatch.setenv("https_proxy", "http://mine:2")
+    s, got = _spawned(tmp_path, monkeypatch, "official")
+    assert got["env"]["https_proxy"] == "http://mine:2" and "HTTPS_PROXY" not in got["env"]
+
+
+def test_models_and_memory_use_the_right_home(tmp_path, monkeypatch):
+    t, off, gl = _homes(tmp_path, monkeypatch)
+    seen = {}
+    monkeypatch.setattr(A, "run_login_shell", lambda cmd, timeout, env_extra=None: seen.update(env=env_extra) or '{"models":[]}')
+    d = _daemon(tmp_path)
+    d.background = lambda fn: fn()
+    d.models("codex", ["codex"], lambda r, e: None)
+    assert seen["env"] == {"CODEX_HOME": str(gl)}                     # the relay's model list
+
+
+def test_history_says_which_platform_a_conversation_last_ran_on(tmp_path, monkeypatch):
+    t, off, gl = _homes(tmp_path, monkeypatch)
+    gl.mkdir(parents=True)
+    (gl / "config.toml").write_text(RELAY_CFG)
+    cwd = str(tmp_path)
+    _rollout_in(off, t, "app", cwd, provider="openai")
+    _rollout_in(off, t, "relay", cwd, provider="relay")
+    _rollout_in(off, t, "hot", cwd, provider="relay-glimpse")
+    _rollout_in(off, t, "renamed", cwd, provider="OpenAI")             # the relay config redefines that name
+    _rollout_in(off, t, "both-define", cwd, provider="shared")         # defined by the store's config too
+    _rollout_in(gl, t, "old-copy", cwd, provider="relay")              # only the shared store is read
+    off.mkdir(exist_ok=True)
+    (off / "config.toml").write_text('[model_providers.shared]\nbase_url = "https://s.example"\n')
+    with open(gl / "config.toml", "a") as f:
+        f.write('[model_providers.OpenAI]\nbase_url = "https://r.example/v1"\n[model_providers.shared]\nbase_url = "x"\n')
+    items = {it["id"]: it["home"] for it in A.codex_history(t)}
+    assert items == {"app": "official", "relay": "glimpse", "hot": "glimpse", "renamed": "glimpse", "both-define": "official"}
+
+
+def test_resume_keeps_the_platform_it_was_asked_for(tmp_path, monkeypatch):
+    t, off, gl = _homes(tmp_path, monkeypatch)
+    _rollout_in(off, t, "conv", str(tmp_path))
+    d = _daemon(tmp_path)
+    monkeypatch.setattr(A.Session, "spawn", lambda self, resume=False: setattr(self, "fd", 99) or setattr(self, "pid", 1))
+    monkeypatch.setattr(d.sel, "register", lambda *a, **k: None, raising=False)
+    s = d.create("codex", str(tmp_path), None, ["codex"], 80, 24, resume_id="conv", sid="eeeeee", codex_use="glimpse")
+    o = d.create("codex", str(tmp_path), None, ["codex"], 80, 24, sid="ffffff", codex_use="official")
+    claude = d.create("claude", str(tmp_path), None, ["claude"], 80, 24, sid="cccccc", codex_use="official")
+    assert (s.codex_use, o.codex_use) == ("glimpse", "official") and s.codex_dir() == o.codex_dir() == str(off)
+    assert s.info()["codex_home"] == "glimpse" and claude.info()["codex_home"] is None
+    d.order[:] = ["eeeeee", "ffffff"]
+    o.agent_session_id = "conv-2"
+    d.save_state()
+    saved = {r["sid"]: r["codex_home"] for r in json.loads((tmp_path / "sessions.json").read_text())["sessions"]}
+    assert saved == {"eeeeee": "glimpse", "ffffff": "official"}
+
+
+def test_restart_switches_the_platform_of_the_same_conversation(tmp_path, monkeypatch):
+    t, off, gl = _homes(tmp_path, monkeypatch)
+    d = _daemon(tmp_path)
+    monkeypatch.setattr(A.Session, "spawn", lambda self, resume=False: setattr(self, "fd", 99) or setattr(self, "pid", 1))
+    monkeypatch.setattr(d.sel, "register", lambda *a, **k: None, raising=False)
+    s = d.create("codex", str(tmp_path), None, ["codex"], 80, 24, sid="aaaaaa", codex_use="official")
+    s.agent_session_id = "conv-1"
+    cl = d.create("claude", str(tmp_path), None, ["claude"], 80, 24, sid="bbbbbb")
+    killed, sent = [], []
+    monkeypatch.setattr(d, "kill", lambda ss: killed.append(ss.sid))
+    d.send = lambda c, obj: sent.append(obj)
+
+    def restart(sid, **kw):
+        sent.clear()
+        d.handle(None, dict({"op": "restart", "sid": sid, "req": 1, "resume": True}, **kw))
+        return sent[-1] if sent else None
+
+    assert restart("aaaaaa", codex_home="glimpse") is None            # answered when the new process runs
+    assert s.codex_use == "glimpse" and s.codex_dir() == str(off) and killed[-1] == "aaaaaa"
+    assert s.restart_req is not None and s.agent_session_id == "conv-1"
+    s.restart_req = None
+    restart("aaaaaa", codex_home="official")
+    assert s.codex_use == "official" and s.codex_dir() == str(off) and s.agent_session_id == "conv-1"
+    s.restart_req = None
+    restart("aaaaaa")
+    assert s.codex_use == "official"
+    for sid, home in (("aaaaaa", "../../etc"), ("bbbbbb", "glimpse")):
+        s.restart_req = None
+        before = s.codex_use
+        err = restart(sid, codex_home=home)
+        assert err and err["t"] == "error", (sid, home, err)
+        assert s.codex_use == before and cl.codex_use == "glimpse"
+
+
+# --- the skill library's MCP server: inline code that asks the daemon, which asks the hub
+
+def test_skills_server_is_wired_into_claude_and_codex_with_no_file_on_disk():
+    d, s = _session("claude")
+    X = A.Extensions(d)
+    mem = A.Memory(d)
+    s.d.sock_name = "@glimpse-test"
+    args = A.extension_args(s, mem, X)
+    entry = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["skills"]
+    # the server is the inline program (works over ssh, where the agent has no file), told socket and session
+    assert entry["args"][0] == "-c" and entry["args"][1] == A.SKILLS_MCP.strip() and entry["args"][2:] == ["@glimpse-test", s.sid]
+    assert "skill_server.py" not in json.dumps(entry)
+    assert A.skills_claude_allow(s) == ["mcp__skills__skill_save", "mcp__skills__skill_list", "mcp__skills__skill_get"]
+    _, cx = _session("codex")
+    cx.d.sock_name = "@glimpse-test"
+    ca = A.extension_args(cx, mem, X)
+    assert any(x.startswith("mcp_servers.skills.command=") for x in ca)
+    assert any(x.startswith("mcp_servers.skills.args=") for x in ca)
+    assert 'mcp_servers.skills.default_tools_approval_mode="approve"' in ca
+    devi = next(x for x in ca if x.startswith("developer_instructions="))
+    assert "skill_save" in devi and "skill_get" in devi
+    # codex gets the program as a TOML string: ASCII only, so the escaping cannot differ between parsers
+    assert A.SKILLS_MCP.isascii()
+
+
+def test_skills_claude_settings_allow_the_tools(tmp_path):
+    argv, path = A.prepare_claude_argv(["claude"], "abc123", str(tmp_path), None, 600, A.skills_claude_allow(None))
+    perms = json.load(open(path))["permissions"]["allow"]
+    assert "mcp__skills__skill_save" in perms
+
+
+def _skills_daemon(tmp_path):
+    d = _daemon(tmp_path)
+    d.sent = []
+    d.send = lambda c, obj: d.sent.append((c, obj))
+    d.sessions["s1"] = object()
+    hub = A.Client.__new__(A.Client)
+    hub.kind, hub.wbuf, hub.subs = "hub", bytearray(), set()
+    mcp = A.Client.__new__(A.Client)
+    mcp.kind, mcp.wbuf, mcp.subs = "cli", bytearray(), set()
+    d.clients = {hub, mcp}
+    return d, hub, mcp
+
+
+def test_daemon_passes_a_skills_request_to_the_hub_and_the_answer_back(tmp_path):
+    d, hub, mcp = _skills_daemon(tmp_path)
+    broadcast = []
+    d.broadcast = lambda obj: broadcast.append(obj)
+    d.handle(mcp, {"op": "skills", "sid": "s1", "action": "list", "args": {}})
+    assert broadcast == [{"t": "skills_req", "id": 1, "sid": "s1", "action": "list", "args": {}}] and not d.sent
+    d.handle(hub, {"op": "skills_reply", "id": 1, "data": {"skills": []}})
+    assert d.sent == [(mcp, {"t": "skills", "data": {"skills": []}})]
+    # an error text comes back as an error; a second reply for the same id (or an unknown id) is dropped
+    d.sent.clear()
+    d.handle(mcp, {"op": "skills", "sid": "s1", "action": "get", "args": {"id": "x"}})
+    d.handle(hub, {"op": "skills_reply", "id": 2, "error": "no such skill"})
+    d.handle(hub, {"op": "skills_reply", "id": 2, "data": {}})
+    d.handle(hub, {"op": "skills_reply", "id": 99, "data": {}})
+    assert d.sent == [(mcp, {"t": "error", "msg": "no such skill"})]
+
+
+def test_daemon_refuses_a_bad_skills_request_and_one_with_no_hub(tmp_path):
+    d, hub, mcp = _skills_daemon(tmp_path)
+    d.broadcast = lambda obj: pytest.fail("must not reach the hub")
+    for bad in ({"sid": "nope", "action": "list", "args": {}}, {"sid": "s1", "action": "rm -rf", "args": {}},
+                {"sid": "s1", "action": "list", "args": "x"}):
+        d.sent.clear()
+        d.handle(mcp, dict(bad, op="skills"))
+        assert d.sent and d.sent[-1][1]["t"] == "error", bad
+    d.clients = {mcp}                                    # no hub connected: say so at once, do not wait
+    d.sent.clear()
+    d.handle(mcp, {"op": "skills", "sid": "s1", "action": "list", "args": {}})
+    assert d.sent[-1][1]["t"] == "error" and not d.skill_wait
+
+
+def test_daemon_gives_up_on_a_skills_request_the_hub_never_answers(tmp_path):
+    d, hub, mcp = _skills_daemon(tmp_path)
+    d.broadcast = lambda obj: None
+    d.timers = []
+    d.handle(mcp, {"op": "skills", "sid": "s1", "action": "list", "args": {}})
+    assert d.skill_wait
+    d.run_timers(A.now() + 60)
+    assert not d.skill_wait and d.sent[-1][1]["t"] == "error"
+
+
+def test_skills_mcp_program_speaks_mcp_and_asks_the_daemon(tmp_path, sock_dir):
+    """The real inline program against a real daemon socket, with a thread playing the hub."""
+    import subprocess
+    import threading
+    sock = os.path.join(sock_dir, "agent.sock")
+    d = A.Daemon(sock, str(tmp_path))
+    d.listen()
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                events = d.sel.select(timeout=0.05)
+            except OSError:
+                return
+            for key, mask in events:
+                kind, obj = key.data
+                if kind == "listen":
+                    cs, _ = d.lsock.accept()
+                    cs.setblocking(False)
+                    c = A.Client(cs)
+                    d.clients.add(c)
+                    d.sel.register(cs, 1, ("client", c))
+                elif kind == "client":
+                    try:
+                        data = obj.sock.recv(65536)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        d.drop(obj)
+                        continue
+                    obj.rbuf += data
+                    while b"\n" in obj.rbuf:
+                        line, obj.rbuf = obj.rbuf.split(b"\n", 1)
+                        d.handle(obj, json.loads(line))
+
+    import types
+    d.sessions["s1"] = types.SimpleNamespace(pendings=[], subs=set())
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    hub = A.Conn(A.connect(sock, timeout=3))
+    hub.call({"op": "hello", "client": "hub"}, ("hello",))
+    p = subprocess.Popen([sys.executable, "-c", A.SKILLS_MCP.strip(), sock, "s1"], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, text=True)
+    try:
+        def rpc(obj):
+            p.stdin.write(json.dumps(obj) + "\n")
+            p.stdin.flush()
+            return json.loads(p.stdout.readline())
+        init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+        assert init["result"]["serverInfo"]["name"] == "glimpse-skills" and init["result"]["protocolVersion"] == "2025-03-26"
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        tools = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
+        assert [x["name"] for x in tools] == ["skill_save", "skill_list", "skill_get"]
+        assert tools[0]["inputSchema"]["required"] == ["name", "content"]
+        # a call goes to the hub as skills_req; the hub's reply becomes the tool's text result
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "skill_save", "arguments": {"name": "n", "content": "c"}}}) + "\n")
+        p.stdin.flush()
+        req = hub.recv(timeout=5)
+        assert req["t"] == "skills_req" and req["action"] == "save" and req["sid"] == "s1" and req["args"] == {"name": "n", "content": "c"}
+        hub.send({"op": "skills_reply", "id": req["id"], "data": {"saved": True, "id": "sk_1"}})
+        res = json.loads(p.stdout.readline())["result"]
+        assert res["isError"] is False and json.loads(res["content"][0]["text"]) == {"saved": True, "id": "sk_1"}
+        # a hub-side error reaches the AI as an error result, and an unknown tool never reaches the hub
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "skill_get", "arguments": {"id": "zzz"}}}) + "\n")
+        p.stdin.flush()
+        req = hub.recv(timeout=5)
+        hub.send({"op": "skills_reply", "id": req["id"], "error": "技能不存在"})
+        res = json.loads(p.stdout.readline())["result"]
+        assert res["isError"] is True and "技能不存在" in res["content"][0]["text"]
+        res = rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "rm", "arguments": {}}})["result"]
+        assert res["isError"] is True
+        assert rpc({"jsonrpc": "2.0", "id": 6, "method": "nope"})["error"]["code"] == -32601
+    finally:
+        p.kill()
+        p.wait()
+        stop.set()
+        t.join(2)
+        hub.s.close()
+        _close_daemon(d)

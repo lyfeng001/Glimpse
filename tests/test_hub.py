@@ -1700,6 +1700,72 @@ def test_schedule_loop_runs_catches_up_and_waits(hub_mod):
 # Gemini key tests
 # ---------------------------------------------------------------------------
 
+def test_gemini_create_defaults_to_agy(hub_mod):
+    import asyncio
+    C, server = hub_mod
+    h = server.Hub(C.load())
+
+    class M:
+        id = "M1"
+        cfg = {"default_cwd": "/tmp", "presets": {}}
+
+        async def call(self, msg, timeout=20):
+            self.request = msg
+            return {"t": "created", "s": {"sid": "abc123"}}
+
+    class P:
+        def send(self, obj):
+            self.response = obj
+
+    m, p = M(), P()
+    asyncio.run(h.create(p, m, {"kind": "gemini", "cwd": "/tmp"}))
+    assert m.request["args"] == ["agy"] and p.response["t"] == "created"
+
+
+def test_gemini_create_rejects_non_gemini_key(hub_mod):
+    import asyncio, pytest
+    C, server = hub_mod
+    cfg = C.load()
+    h = server.Hub(cfg)
+    class _M:
+        id = "M1"
+        cfg = {"default_cwd": "/tmp"}
+    class _P:
+        def send(self, obj): pass
+    with pytest.raises(ValueError, match="Gemini"):
+        asyncio.run(h.create(_P(), _M(), {"kind": "gemini", "key": "k1", "cwd": "/tmp"}))
+
+
+def test_gemini_custom_key_saved_with_kind(hub_mod, monkeypatch):
+    """Saving a custom key from a Gemini session retains its protocol kind."""
+    import asyncio
+    C, server = hub_mod
+    cfg = C.load()
+    h = server.Hub(cfg)
+    saved = []
+    monkeypatch.setattr(server.C, "save", lambda c: saved.append(c))
+
+    class _M:
+        id = "M1"
+        sessions = {"s1": {"sid": "s1", "kind": "gemini", "key": "old", "status": "idle"}}
+        async def call(self, obj, timeout=20):
+            self.request = obj
+            return {"t": "restarted", "hot": False}
+
+    class _P:
+        sent = []
+        def send(self, obj): self.sent.append(obj)
+
+    m, p = _M(), _P()
+    asyncio.run(h.restart(p, m, {"sid": "s1", "new_key": {"value": "AQ.new", "save_as": "new-gemini"}}))
+    profile = next(x for x in cfg["keys"]["profiles"] if x["name"] == "new-gemini")
+    assert profile["kind"] == "gemini"
+    assert m.request["env"]["GEMINI_API_KEY"] == "AQ.new"
+    assert m.request["key"] == "new-gemini"
+    assert saved
+
+
+
 def test_gemini_env_for_returns_base_url(hub_mod, tmp_path):
     """env_for("gemini", gemini_key) returns GEMINI_API_KEY (native gemini CLI, no proxy)."""
     C, server = hub_mod
@@ -1709,6 +1775,31 @@ def test_gemini_env_for_returns_base_url(hub_mod, tmp_path):
     env = h.env_for("gemini", "gk")
     assert env is not None
     assert env.get("GEMINI_API_KEY") == "AQ.test"
+
+
+def test_gemini_oauth_env_for_no_api_key(hub_mod):
+    """env_for("gemini", oauth_key) returns no GEMINI_API_KEY (agy reads from keyring)."""
+    C, server = hub_mod
+    cfg = C.load()
+    cfg["keys"]["profiles"].append({"name": "gk-oauth", "value": "", "kind": "gemini", "auth": "oauth"})
+    h = server.Hub(cfg)
+    env = h.env_for("gemini", "gk-oauth")
+    assert env is not None
+    assert "GEMINI_API_KEY" not in env
+    assert env.get("GEMINI_CLI_TRUST_WORKSPACE") == "true"
+
+
+def test_gemini_oauth_with_proxy(hub_mod):
+    """OAuth key with proxy sets HTTPS_PROXY but no GEMINI_API_KEY."""
+    C, server = hub_mod
+    cfg = C.load()
+    cfg["keys"]["profiles"].append({"name": "gk-oauth", "value": "", "kind": "gemini", "auth": "oauth", "proxy": "http://127.0.0.1:7890"})
+    h = server.Hub(cfg)
+    env = h.env_for("gemini", "gk-oauth")
+    assert env is not None
+    assert "GEMINI_API_KEY" not in env
+    assert env.get("HTTPS_PROXY") == "http://127.0.0.1:7890"
+    assert env.get("HTTP_PROXY") == "http://127.0.0.1:7890"
 
 
 def test_gemini_env_for_blocks_codex(hub_mod):
@@ -1856,6 +1947,56 @@ def test_skills_add_get_inject(hub_mod, tmp_path):
     assert h.skills == []
 
 
+def test_slash_skill_in_a_phone_message_becomes_the_skill_text(hub_mod):
+    import asyncio
+    C, server = hub_mod
+    h = server.Hub(C.load())
+
+    class _P:
+        def __init__(self): self.sent = []
+        def send(self, o): self.sent.append(o)
+        subs = set()
+
+    class _M:
+        id = "M1"
+        name = "m1"
+        sessions = {"s1": {"sid": "s1", "kind": "codex"}, "s2": {"sid": "s2", "kind": "codex"},
+                    "sh": {"sid": "sh", "kind": "shell"}}
+        def __init__(self): self.writes = []
+        def next_req(self): return 1
+        def write(self, o): self.writes.append(o)
+    m = _M()
+    h.machines["M1"] = m
+    p = _P()
+    now = 1.0
+    h.skills = [
+        {"id": "sk_a", "name": "审查  规范", "content": "先看正确性\n再看风格", "scope": "global",
+         "visible_to": ["claude", "codex", "gemini"], "session": None, "created_at": now, "updated_at": now},
+        {"id": "sk_b", "name": "审查 规范", "content": "只给 s1 的版本", "scope": "session",
+         "visible_to": ["codex"], "session": "s1", "created_at": now, "updated_at": now},
+        {"id": "sk_c", "name": "claude专用", "content": "x", "scope": "global", "visible_to": ["claude"],
+         "session": None, "created_at": now, "updated_at": now}]
+
+    def send(sid, text):
+        m.writes.clear(); p.sent.clear()
+        asyncio.run(h.phone_op(p, {"op": "text", "m": "M1", "sid": sid, "text": text}))
+        return [w["text"] for w in m.writes]
+
+    # the whole command line is replaced, name matched ignoring case and runs of spaces; the session's own wins
+    assert send("s1", "/skill 审查 规范") == ["只给 s1 的版本"]
+    assert send("s2", "/skill 审查 规范") == ["先看正确性\n再看风格"]
+    # text around it stays: the picker appends the command on a new line of what the user already wrote
+    assert send("s2", "先帮我看这个 diff\n/skill 审查 规范\n谢谢") == ["先帮我看这个 diff\n先看正确性\n再看风格\n谢谢"]
+    # not a command: /skills is codex's own, and a /skill that is only part of a sentence is left alone
+    assert send("s1", "/skills") == ["/skills"]
+    assert send("s1", "用 /skill 审查 规范 吧") == ["用 /skill 审查 规范 吧"]
+    # a name nobody answers to, or a skill for another kind, is an error the phone sees, nothing reaches the session
+    assert send("s1", "/skill 没有这个") == [] and "没有名为 没有这个 的技能" in p.sent[-1]["msg"]
+    assert send("s1", "/skill claude专用") == [] and p.sent[-1]["t"] == "error"
+    # a shell's lines are its own
+    assert send("sh", "/skill 审查 规范") == ["/skill 审查 规范"]
+
+
 def test_skills_check_scope_needs_session():
     import sys, os
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "hub"))
@@ -1865,3 +2006,135 @@ def test_skills_check_scope_needs_session():
         SK.check({"name": "n", "scope": "session"})      # missing session id
     ok = SK.check({"name": "n", "scope": "session", "session": "abc", "content": "x"})
     assert ok["session"] == "abc"
+    # gemini is a session kind like the others; unknown kinds are dropped, nothing left = all kinds
+    assert SK.check({"name": "n", "visible_to": ["gemini", "bogus"]})["visible_to"] == ["gemini"]
+    assert SK.check({"name": "n", "visible_to": ["bogus"]})["visible_to"] == list(SK.KINDS)
+
+
+def test_skill_inject_checks_kind_and_scope(hub_mod):
+    import asyncio
+    C, server = hub_mod
+    h = server.Hub(C.load())
+
+    class _P:
+        def __init__(self): self.sent = []
+        def send(self, o): self.sent.append(o)
+
+    class _M:
+        id = "M1"
+        sessions = {"s1": {"sid": "s1", "kind": "codex"}, "s2": {"sid": "s2", "kind": "gemini"}}
+        def __init__(self): self.writes = []
+        def write(self, o): self.writes.append(o)
+    m, p = _M(), _P()
+    h.machines["M1"] = m
+
+    async def run(op, **kw):
+        await h.phone_op(p, dict(kw, op=op))
+    asyncio.run(run("skill_add", name="only claude", content="a", visible_to=["claude"]))
+    asyncio.run(run("skill_add", name="s2 only", content="b", scope="session", session="s2"))
+    a, b = h.skills
+    asyncio.run(run("skill_inject", id=a["id"], m="M1", sid="s1"))     # codex session, claude-only skill
+    assert p.sent[-1]["t"] == "error" and not m.writes
+    asyncio.run(run("skill_inject", id=b["id"], m="M1", sid="s1"))     # belongs to s2
+    assert p.sent[-1]["t"] == "error" and not m.writes
+    asyncio.run(run("skill_inject", id=b["id"], m="M1", sid="s2"))
+    assert m.writes == [{"op": "text", "sid": "s2", "text": "b"}] and p.sent[-1]["name"] == "s2 only"
+    # the list carries a preview so the UI needs no extra round trip
+    assert h.skills_view()[0]["preview"] == "a" and h.skills_view()[0]["chars"] == 1
+
+
+def test_ai_session_saves_lists_and_reads_skills_through_the_agent(hub_mod):
+    import asyncio
+    C, server = hub_mod
+    h = server.Hub(C.load())
+
+    class _M:
+        id = "M1"
+        sessions = {"s1": {"sid": "s1", "kind": "claude"}, "s2": {"sid": "s2", "kind": "codex"}}
+        def __init__(self): self.writes = []
+        def write(self, o): self.writes.append(o)
+    m = _M()
+    h.machines["M1"] = m
+
+    def ask(sid, action, **args):
+        m.writes.clear()
+        asyncio.run(h.on_machine_msg(m, {"t": "skills_req", "id": 7, "sid": sid, "action": action, "args": args}))
+        assert len(m.writes) == 1 and m.writes[0]["op"] == "skills_reply" and m.writes[0]["id"] == 7
+        return m.writes[0]
+
+    # "save this as a skill": new, global by default, visible to every kind, in the list and on disk
+    r = ask("s1", "save", name="审查规范", content="先看正确性")
+    assert r["data"]["saved"] and r["data"]["scope"] == "global"
+    (k,) = h.skills
+    assert k["name"] == "审查规范" and k["content"] == "先看正确性" and k["visible_to"] == list(server.SK.KINDS)
+    assert h.state_dirty.is_set() and h.skills_view()[0]["preview"] == "先看正确性"
+    assert json.load(open(h.skills_path))["skills"][0]["name"] == "审查规范"         # written to data/skills.json
+    # a session-scoped skill belongs to the session that saved it; other sessions neither list nor read it
+    r = ask("s1", "save", name="只给我", content="x", scope="session")
+    mine = r["data"]["id"]
+    assert [x["name"] for x in ask("s1", "list")["data"]["skills"]] == ["审查规范", "只给我"]
+    assert [x["name"] for x in ask("s2", "list")["data"]["skills"]] == ["审查规范"]
+    assert ask("s2", "get", id=mine)["error"]
+    assert ask("s1", "get", id=mine)["data"]["content"] == "x"
+    # a skill the user limited to claude is not offered to a codex session
+    h.skills[0]["visible_to"] = ["claude"]
+    assert [x["name"] for x in ask("s2", "list")["data"]["skills"]] == []
+    assert ask("s2", "get", id=h.skills[0]["id"])["error"]
+    # saving with an id updates that skill in place (same id, new text, one entry); another session cannot touch it
+    r = ask("s1", "save", id=h.skills[0]["id"], name="审查规范 v2", content="新的")
+    assert r["data"]["id"] == h.skills[0]["id"] and len(h.skills) == 2 and h.skills[0]["content"] == "新的"
+    assert h.skills[0]["visible_to"] == ["claude"]                      # what the user set stays
+    assert ask("s2", "save", id=mine, name="x", content="y")["error"] and h.skills[1]["content"] == "x"
+    # empty content, an unknown id and a name-less call are refused and change nothing
+    n = len(h.skills)
+    for bad in (dict(name="n", content="  "), dict(name="", content="c"), dict(id="sk_nope", name="n", content="c")):
+        assert ask("s1", "save", **bad)["error"], bad
+    assert len(h.skills) == n
+
+
+def test_todo_edit_keeps_done_time():
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "hub"))
+    import todos as TD
+    t = TD.check({"title": "x", "done": True, "done_at": 100.0, "created_at": 50.0})
+    assert TD.check(dict(t, title="renamed"))["done_at"] == 100.0
+
+
+def test_codex_create_passes_the_codex_home_choice(hub_mod):
+    import asyncio, pytest
+    C, server = hub_mod
+    h = server.Hub(C.load())
+
+    class M:
+        id = "M1"
+
+        def __init__(self, presets):
+            self.cfg = {"default_cwd": "/tmp", "presets": presets}
+
+        async def call(self, msg, timeout=20):
+            self.request = msg
+            return {"t": "created", "s": {"sid": "abc123"}}
+
+    class P:
+        def send(self, obj):
+            self.response = obj
+
+    def create(presets, **msg):
+        m, p = M(presets), P()
+        asyncio.run(h.create(p, m, dict({"kind": "codex", "cwd": "/tmp"}, **msg)))
+        return m.request, p.response
+
+    # nothing set: the official ~/.codex (OpenAI); the relay copy is a choice
+    assert create({})[0]["codex_home"] == "official"
+    assert create({"codex": {"argv": ["codex"], "home": "glimpse"}})[0]["codex_home"] == "glimpse"
+    assert create({"codex": {"home": "glimpse"}}, codex_home="official")[0]["codex_home"] == "official"
+    assert create({}, codex_home="glimpse")[0]["codex_home"] == "glimpse"
+    # an adopted conversation of the official app is resumed there
+    assert create({}, codex_home="official", resume_id="019a-conv")[0]["resume_id"] == "019a-conv"
+    # only codex has the setting; garbage is refused
+    assert "codex_home" not in create({}, kind="claude")[0]
+    with pytest.raises(ValueError):
+        create({}, codex_home="../../etc")
+    # the machine list tells the phone each machine's default
+    assert h.presets_view(M({"codex": {"home": "glimpse"}}))["codex"]["home"] == "glimpse"
+    assert h.presets_view(M({}))["codex"]["home"] == "official"

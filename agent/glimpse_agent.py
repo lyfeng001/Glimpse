@@ -857,21 +857,22 @@ def codex_question_reply(txt):
 
 def parse_codex_line(d):
     """One codex rollout JSON object -> list of (role, text, extra) plus optional ("@done"/"@error", text)."""
-    if d.get("type") != "event_msg":
-        return []
     p = d.get("payload") or {}
     pt = p.get("type")
+    if d.get("type") == "response_item" and pt == "message" and p.get("role") in ("user", "assistant"):
+        # newer codex (seen 2026-12) records the conversation only as response items. The item_completed
+        # events then carry the tool calls but not the text, so the chat would show tools and no messages.
+        # commentary is the model's own progress notes between tool calls. They used to be hidden, but
+        # since 2026-12 they are the only place a turn's intermediate replies are recorded (the item_completed
+        # events carry the tool calls, not the text), so the chat shows them. final_answer is the reply itself.
+        return codex_message(p.get("role"), p.get("content"))
+    if d.get("type") != "event_msg":
+        return []
     if pt == "item_completed":
         it = p.get("item") or {}
         t = it.get("type")
-        if t == "UserMessage":
-            txt = "\n".join(c.get("text", "") for c in it.get("content") or [] if isinstance(c, dict))
-            txt = codex_question_reply(txt.strip())
-            return [("user", txt.strip(), {})] if txt.strip() else []
-        if t == "AgentMessage":
-            c = it.get("content")
-            txt = "\n".join(x.get("text", "") for x in c if isinstance(x, dict)) if isinstance(c, list) else str(c or "")
-            return [("assistant", txt.strip(), {})] if txt.strip() else []
+        if t in ("UserMessage", "AgentMessage"):
+            return codex_message("user" if t == "UserMessage" else "assistant", it.get("content"))
         if t == "CommandExecution":
             cmd = it.get("command")
             if isinstance(cmd, list):
@@ -903,6 +904,28 @@ def parse_codex_line(d):
     if pt == "turn_aborted":
         return [("@aborted", p.get("reason") or "", {})]
     return []
+
+
+def codex_message_key(text):
+    """What makes two copies of one codex message the same: the text, so a response item and the item_completed
+    event that repeats it (or a task_complete that quotes the answer) collapse into one chat row."""
+    return " ".join(text.split())[:400]
+
+
+def codex_message(role, content):
+    """A codex message (response_item or item_completed) -> one chat row, or [] when there is nothing to show."""
+    if isinstance(content, list):
+        txt = "\n".join(c.get("text", "") for c in content if isinstance(c, dict) and isinstance(c.get("text"), str))
+    else:
+        txt = str(content or "")
+    txt = codex_question_reply(txt.strip())
+    # codex's own bookkeeping, injected as a user message: goal state, steer reminders, aborted-turn notes, the
+    # environment (cwd, date, shell) and the project's AGENTS.md
+    if "<codex_internal_context" in txt or txt.startswith(("<turn_aborted>", "<environment_context>")) or \
+            (txt.startswith("# AGENTS.md instructions") and "<INSTRUCTIONS>" in txt):
+        return []
+    role = "assistant" if role == "assistant" else "user"
+    return [(role, txt.strip(), {})] if txt.strip() else []
 
 
 def iso_ts(s):
@@ -946,8 +969,147 @@ def rollout_meta(path):
     return meta
 
 
-def codex_day_dirs(since, days):
-    root = os.path.expanduser("~/.codex/sessions")
+# Every Glimpse codex session keeps its conversations in one home: the official one (~/.codex, or the user's own
+# $CODEX_HOME), shared with the official Codex app, so a conversation continues whichever platform it runs on. The
+# platform is only configuration: "official" runs on that home's config.toml and ChatGPT login; "glimpse" (乐玩云,
+# a relay provider) adds the model provider of Glimpse's config home (~/.glimpse/codex-home/config.toml, moved by
+# GLIMPSE_CODEX_HOME) on the command line. Until 2026-12 the relay ran in a full copy of ~/.codex in that directory:
+# merge_codex_store() brings what went on only in that copy back into the shared home, once.
+CODEX_MARKER = ".glimpse-migrated"     # the old full copy
+CODEX_MERGED = ".glimpse-merged"       # its conversations were merged into the shared home
+_CODEX_LOCK = None
+
+
+def codex_conf_home():
+    """Glimpse's codex config home: the config.toml of 乐玩云 sessions (not created here)."""
+    own = os.environ.get("GLIMPSE_CODEX_HOME")
+    return os.path.expanduser(own) if own else os.path.join(os.path.expanduser("~"), ".glimpse", "codex-home")
+
+
+def codex_home():
+    """The CODEX_HOME of every codex session: $CODEX_HOME unless it is Glimpse's config home (the shell of a session
+    started by an older agent exports that), else ~/.codex."""
+    c = os.environ.get("CODEX_HOME")
+    if c and os.path.realpath(os.path.expanduser(c)) != os.path.realpath(codex_conf_home()):
+        return os.path.expanduser(c)
+    return os.path.join(os.path.expanduser("~"), ".codex")
+
+
+def _codex_lock():
+    global _CODEX_LOCK
+    import threading
+    if _CODEX_LOCK is None:
+        _CODEX_LOCK = threading.Lock()
+    return _CODEX_LOCK
+
+
+def _is_prefix(short, long_):
+    """Does file `long_` start with all the bytes of file `short`?"""
+    try:
+        with open(short, "rb") as a, open(long_, "rb") as b:
+            while True:
+                x = a.read(1 << 20)
+                if not x:
+                    return True
+                if b.read(len(x)) != x:
+                    return False
+    except OSError:
+        return False
+
+
+def _same_tail(a, b, n=1 << 20):
+    """Do two files of the same size end with the same last n bytes?"""
+    try:
+        with open(a, "rb") as x, open(b, "rb") as y:
+            x.seek(max(0, os.fstat(x.fileno()).st_size - n))
+            y.seek(max(0, os.fstat(y.fileno()).st_size - n))
+            return x.read(n) == y.read(n)
+    except OSError:
+        return False
+
+
+def merge_codex_store():
+    """Once, if Glimpse's config home is an old full copy of ~/.codex: rollouts the shared home lacks, or that went on
+    further in the copy (the shared file is their beginning), are copied into the shared home; prompts only the copy's
+    history.jsonl has are appended to the shared one. A conversation that went on differently in both stays as the
+    shared home has it. The copy is left on disk. Safe before every codex spawn: afterwards it only checks a marker."""
+    old = codex_conf_home()
+    done = os.path.join(old, CODEX_MERGED)
+    if os.path.exists(done) or not os.path.exists(os.path.join(old, CODEX_MARKER)):
+        return
+    import shutil
+    with _codex_lock():
+        if os.path.exists(done):
+            return
+        store = codex_home()
+        n = kept = 0
+        if os.path.realpath(store) != os.path.realpath(old):
+            src = os.path.join(old, "sessions")
+            for p in sorted(glob.glob(os.path.join(glob.escape(src), "*", "*", "*", "rollout-*.jsonl"))):
+                q = os.path.join(codex_sessions_root(store), os.path.relpath(p, src))
+                try:
+                    size = os.stat(p).st_size
+                    if os.path.exists(q):
+                        have = os.stat(q).st_size
+                        if size == have and _same_tail(p, q):
+                            continue                 # the copy as it was made (only its end is read: gigabytes)
+                        if size < have or not _is_prefix(q, p):
+                            kept += size > have or not _is_prefix(p, q)      # a fork, not just behind the shared file
+                            continue
+                    elif find_codex_rollout_by_id(os.path.basename(p)[-41:-6], store):
+                        continue                 # the shared home has this conversation in another file
+                    os.makedirs(os.path.dirname(q), mode=0o700, exist_ok=True)
+                    shutil.copy2(p, q + ".glimpse-tmp")
+                    os.replace(q + ".glimpse-tmp", q)
+                    n += 1
+                except OSError:
+                    continue
+            try:
+                with open(os.path.join(old, "history.jsonl"), "rb") as f:
+                    mine = f.read().splitlines()
+                hp = os.path.join(store, "history.jsonl")
+                try:
+                    with open(hp, "rb") as f:
+                        have = set(f.read().splitlines())
+                except OSError:
+                    have = set()
+                extra = [ln for ln in mine if ln.strip() and ln not in have]
+                if extra:
+                    fd = os.open(hp, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                    with os.fdopen(fd, "ab") as f:
+                        f.write(b"".join(ln + b"\n" for ln in extra))
+            except OSError:
+                pass
+        with open(done, "w") as f:
+            f.write("merged into %s on %s: %d rollouts copied, %d that went on differently left as they were\n"
+                    % (store, time.strftime("%Y-%m-%d %H:%M:%S"), n, kept))
+        sys.stderr.write("glimpse: merged the old codex copy into %s (%d rollouts, %d kept)\n" % (store, n, kept))
+
+
+def ensure_codex_conf():
+    """Glimpse's config home, returned. A new one gets a copy of the shared home's config.toml to point at the relay
+    (its model_provider); an old full copy is merged back first."""
+    merge_codex_store()
+    dst = codex_conf_home()
+    cfg = os.path.join(dst, "config.toml")
+    if not os.path.exists(cfg):
+        with _codex_lock():
+            os.makedirs(dst, mode=0o700, exist_ok=True)
+            src = os.path.join(codex_home(), "config.toml")
+            if not os.path.exists(cfg) and os.path.isfile(src):
+                import shutil
+                shutil.copy2(src, cfg + ".tmp")
+                os.chmod(cfg + ".tmp", 0o600)
+                os.replace(cfg + ".tmp", cfg)
+    return dst
+
+
+def codex_sessions_root(home=None):
+    return os.path.join(home or codex_home(), "sessions")
+
+
+def codex_day_dirs(since, days, home=None):
+    root = codex_sessions_root(home)
     out = []
     for back in range(days):
         day = time.localtime(since - back * 86400)
@@ -955,10 +1117,10 @@ def codex_day_dirs(since, days):
     return out
 
 
-def find_codex_rollout(cwd, since, taken):
+def find_codex_rollout(cwd, since, taken, home=None):
     """The rollout a freshly started codex writes: same cwd, started (not just modified) after spawn."""
     cands = []
-    for d in codex_day_dirs(since, 2):
+    for d in codex_day_dirs(since, 2, home):
         try:
             names = os.listdir(d)
         except OSError:
@@ -1061,11 +1223,52 @@ def read_jsonl_end(path, max_bytes=16 * 1024 * 1024):
     return out, start + cut
 
 
-def find_codex_rollout_by_id(tid):
-    """Newest rollout file of a codex thread id, any date (resumed conversations)."""
+def find_codex_rollout_by_id(tid, home=None):
+    """Newest rollout file of a codex thread id, any date (resumed conversations).
+
+    The session index is one small file and names the day, so it is tried first. It is only a hint: codex rewrites
+    it, and a conversation resumed on another day lives in a newer file than the index says. The day directories
+    newer than the indexed one are scanned too and the file modified last wins. The full scan is a last resort. It
+    reads every file name under the home, which is slow once a home holds the whole copied history."""
     if not tid or not ID_RE.match(tid):
         return None
-    root = os.path.expanduser("~/.codex/sessions")
+    root = codex_sessions_root(home)
+    days = []
+    try:
+        with open(os.path.join(os.path.dirname(root), "session_index.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                if '"%s"' % tid not in line:
+                    continue
+                try:
+                    day = json.loads(line).get("updated_at") or ""
+                except ValueError:
+                    continue
+                if len(day) >= 10:
+                    days.append(os.path.join(root, day[:4], day[5:7], day[8:10]))
+    except OSError:
+        pass
+    best = None
+    seen = set()
+    for day in days + [p for p in glob.glob(os.path.join(glob.escape(root), "*", "*", "*")) if p > max(days, default="")]:
+        if day in seen:
+            continue
+        seen.add(day)
+        try:
+            names = os.listdir(day)
+        except OSError:
+            continue
+        for n in names:
+            if tid not in n or not n.endswith(".jsonl"):
+                continue
+            p = os.path.join(day, n)
+            try:
+                m = os.stat(p).st_mtime
+            except OSError:
+                continue
+            if best is None or m > best[0]:
+                best = (m, p)
+    if best:
+        return best[1]
     cands = []
     for p in glob.glob(os.path.join(glob.escape(root), "*", "*", "*", "rollout-*%s.jsonl" % tid)):
         try:
@@ -1158,39 +1361,59 @@ def codex_title(d):
     return None
 
 
+def _codex_rollout_info(p):
+    """{"kind", "id", "cwd", "title"} of a codex rollout file, or None (no real prompt yet / a sub-agent thread)."""
+    info = {"meta": None, "title": None}
+
+    def see(obj):
+        if info["meta"] is None:
+            if obj.get("type") != "session_meta":
+                return True
+            pl = obj.get("payload") or {}
+            src = pl.get("source")
+            if isinstance(src, dict) or pl.get("thread_source") == "subagent":
+                return True
+            info["meta"] = pl
+            return False
+        info["title"] = codex_title(obj)
+        return info["title"] is not None
+    scan_head(p, see, max_lines=2000, max_bytes=16 * 1024 * 1024)
+    m = info["meta"]
+    if not m or not m.get("id") or not info["title"]:
+        return None
+    return {"kind": "codex", "id": str(m["id"]), "cwd": m.get("cwd") or "", "title": info["title"],
+            "provider": m.get("model_provider")}
+
+
+def codex_relay_providers():
+    """Provider ids that mean 乐玩云: the ones Glimpse's config home defines and the store's own config does not."""
+    def ids(home):
+        try:
+            with open(os.path.join(home, "config.toml"), errors="replace") as f:
+                t = toml_tables(f.read())
+        except OSError:
+            return set()
+        return {k.split(".")[1].strip('"') for k in t if k.startswith("model_providers.") and k.count(".") >= 1}
+    return ids(codex_conf_home()) - ids(codex_home())
+
+
 def codex_history(t=None):
+    """Recent codex conversations, each with `home`: the platform it was started on ("glimpse" when its rollout
+    recorded a relay provider, as is or as the hot-key clone "<provider>-glimpse"; else "official")."""
     out = []
     t = now() if t is None else t
+    relay = codex_relay_providers()
     for d in codex_day_dirs(t, HISTORY_DAYS):
         for p in glob.glob(os.path.join(glob.escape(d), "rollout-*.jsonl")):
             try:
                 st = os.stat(p)
             except OSError:
                 continue
-
-            def build(p=p):
-                info = {"meta": None, "title": None}
-
-                def see(obj):
-                    if info["meta"] is None:
-                        if obj.get("type") != "session_meta":
-                            return True
-                        pl = obj.get("payload") or {}
-                        src = pl.get("source")
-                        if isinstance(src, dict) or pl.get("thread_source") == "subagent":
-                            return True
-                        info["meta"] = pl
-                        return False
-                    info["title"] = codex_title(obj)
-                    return info["title"] is not None
-                scan_head(p, see, max_lines=2000, max_bytes=16 * 1024 * 1024)
-                m = info["meta"]
-                if not m or not m.get("id") or not info["title"]:
-                    return None
-                return {"kind": "codex", "id": str(m["id"]), "cwd": m.get("cwd") or "", "title": info["title"]}
-            it = _cached(p, st, build)
+            it = _cached(p, st, lambda p=p: _codex_rollout_info(p))
             if it:
-                out.append(dict(it, updated=st.st_mtime))
+                prov = it.get("provider") or ""
+                out.append(dict(it, updated=st.st_mtime, home="glimpse" if prov in relay or (
+                    prov.endswith("-glimpse") and prov[:-8] in relay) else "official"))
     # a resumed conversation can have several files: keep the newest
     best = {}
     for it in out:
@@ -1274,6 +1497,7 @@ class UsageToday:
                                int(us.get("cache_creation_input_tokens") or 0)))
 
     def _codex(self, path, st, d0, d1):
+        st.setdefault("tid", (re.search(r"rollout-\d{4}-\d\d-\d\dT[\d-]+-(.+)\.jsonl$", os.path.basename(path)) or [None, None])[1])
         for d in self._read(path, st, (b"token_count", b"turn_context")):
             if not isinstance(d, dict):
                 continue
@@ -1338,7 +1562,7 @@ class UsageToday:
             e = by.setdefault(m or "unknown", {"input": 0, "output": 0})
             e["input"] += i
             e["output"] += o
-        for st in self.files.values():
+        for st in sorted(self.files.values(), key=lambda x: -(x["key"][1] if x.get("key") else 0)):
             if st["kind"] == "claude":
                 for mid, model, i, o, cr, cw in st["rows"]:
                     if mid in mids:
@@ -1350,6 +1574,11 @@ class UsageToday:
                     cl["cache_write"] += cw
                     add_model(model, i + cr + cw, o)
             elif st["last"]:
+                tid = st.get("tid")
+                if tid:
+                    if tid in mids:
+                        continue           # the same conversation in the other codex home (the copy made at first start)
+                    mids.add(tid)
                 b = st["before"] or (0, 0, 0)
                 inp, cached, out = (max(0, x - y) for x, y in zip(st["last"], b))
                 cx["input"] += max(0, inp - cached)
@@ -1408,6 +1637,8 @@ class Session:
         self.spawned_at = self.created
         self.resumed_at = None
         self.overrides = {}            # codex launch overrides: model / effort / approval / sandbox
+        self.codex_bound = None        # codex: the provider id the resumed conversation is bound to (spawn sets it)
+        self.codex_use = "glimpse"     # codex platform: "glimpse" (乐玩云 relay provider) or "official" (ChatGPT login); both in ~/.codex
         self.cx_mode = {}              # codex settings from the rollout turn_context
         self.cmode = None              # claude permission mode read from the footer
         self.cx_side = None            # codex side conversation (/btw) open: "side" / "main" on screen (Screen.codex_side)
@@ -1464,6 +1695,7 @@ class Session:
                 "key": self.key, "restarts": self.restarts, "auto_continue": self.auto_continue, "ac_count": self.ac_count, "mode": self.mode(), "overrides": dict(self.overrides),
                 "memory": self.memory_project, "vault": getattr(self, "vault_project", None),
                 "hot_key": bool(self.key_file) and self.fd is not None,
+                "codex_home": self.codex_use if self.kind == "codex" else None,
                 "menu": self.menu, "side": self.cx_side}
 
     def touch(self):
@@ -1477,6 +1709,14 @@ class Session:
         if attention != "keep":
             self.attention = attention
         self.touch()
+
+    def codex_dir(self):
+        """The CODEX_HOME this codex session runs with: the shared conversation store, whatever the platform."""
+        return codex_home()
+
+    def codex_conf(self):
+        """Where this session's provider settings come from: Glimpse's config home for 乐玩云, else the store's."""
+        return ensure_codex_conf() if self.codex_use == "glimpse" else codex_home()
 
     # --- process
     def launch_argv(self, resume=False):
@@ -1499,9 +1739,11 @@ class Session:
 
     def hot_key_setup(self, argv):
         """Before spawn: can this session's key be swapped live? Then write the key file and return
-        (env vars to remove, extra codex argv). None: classic env / settings key (a swap restarts)."""
+        (env vars to remove, extra codex argv). None: classic env / settings key (a swap restarts).
+        agy reads GEMINI_API_KEY from its startup env, so a gemini session can never hot-swap:
+        a key change always restarts (gemini → gemini swaps are allowed by the hub)."""
         self.key_file = None
-        if len(self.env) != 1 or self.kind not in ("claude", "codex", "gemini"):
+        if len(self.env) != 1 or self.kind not in ("claude", "codex"):
             return None
         var, value = next(iter(self.env.items()))
         tmpl = []
@@ -1510,7 +1752,9 @@ class Session:
                 return None
             drop = CLAUDE_KEY_VARS
         else:
-            tmpl = codex_hot_provider(argv, var)
+            if self.codex_use != "glimpse":
+                return None            # the key belongs to the relay; the official platform signs in with ChatGPT
+            tmpl = codex_hot_provider(argv, var, self.codex_conf(), name=self.codex_bound)
             if tmpl is None:
                 return None
             drop = (var,)
@@ -1548,6 +1792,20 @@ class Session:
         # Constant agy env: trust any workspace the session runs in (headless use)
         if self.kind == "gemini":
             env["GEMINI_CLI_TRUST_WORKSPACE"] = "true"
+        if self.kind == "codex":
+            merge_codex_store()
+            env["CODEX_HOME"] = self.codex_dir()       # one store for both platforms; 乐玩云 adds its provider below
+            self.codex_bound = codex_thread_provider(self.agent_session_id, self.codex_dir()) \
+                if resume and self.agent_session_id else None
+            if self.codex_use == "glimpse" and self.codex_bound in CODEX_BUILTIN_PROVIDERS:
+                self.codex_use = "official"
+                it = self.add_chat("system", tr("—— 这段对话是在 OpenAI 官方开始的，Codex 不允许换到乐玩云，按官方继续 ——"))
+                if it:
+                    self.d.send_subs(self, {"t": "chat", "sid": self.sid, "items": [it]})
+        if self.kind == "codex" and self.codex_use == "official" and not any(v in env for v in PROXY_VARS):
+            # the ChatGPT login of the official platform goes to chatgpt.com, which may only be reachable through
+            # the system proxy that codex does not read; an explicit *_PROXY in the environment wins
+            env.update(system_proxy_env())
         if "ANTHROPIC_API_KEY" in self.env:
             # this session authenticates by API key (Gemini proxy): a token inherited from the daemon's
             # environment would make claude warn about both ANTHROPIC_AUTH_TOKEN and ANTHROPIC_API_KEY
@@ -1568,6 +1826,15 @@ class Session:
                 env.pop(v, None)
             if self.kind == "codex":
                 argv = argv[:1] + hot[1] + argv[1:]
+        elif self.kind == "codex" and self.codex_use == "glimpse" and argv:
+            argv = argv[:1] + codex_relay_args(argv, self.codex_conf(), self.codex_bound) + argv[1:]
+        if self.kind == "codex" and self.codex_use == "glimpse" and argv:
+            # the shared store holds the official platform's ChatGPT login (auth.json): a relay session that sees it
+            # calls chatgpt.com (apps, plugins, analytics) before every turn and, where that is blocked, waits for
+            # timeouts (10-35 s before the message is even recorded). Credentials in memory only: auth.json is not read
+            argv = argv[:1] + ["-c", 'cli_auth_credentials_store="ephemeral"'] + argv[1:]
+        if self.kind == "codex" and self.codex_use == "official" and argv:
+            argv = argv[:1] + codex_official_args(argv, self.codex_bound, self.codex_dir()) + argv[1:]
         self.d.memory.attach(self)
         self.d.ext.attach(self)
         if self.kind in ("claude", "codex", "gemini") and argv:
@@ -1575,7 +1842,8 @@ class Session:
         if self.kind == "claude":
             argv, self.settings_file = prepare_claude_argv(argv, self.sid, self.d.sdir, None if hot else self.env,
                                                            self.d.approval_wait,
-                                                           self.d.memory.claude_allow(self) + self.d.ext.claude_allow(self),
+                                                           self.d.memory.claude_allow(self) + self.d.ext.claude_allow(self)
+                                                           + skills_claude_allow(self),
                                                            key_file=self.key_file if hot else None,
                                                            sock=self.d.sock_name)
         shell = env.get("SHELL")
@@ -1593,6 +1861,9 @@ class Session:
             if hot:
                 # an `export ANTHROPIC_AUTH_TOKEN=...` / `export V_API_KEY=...` in the rc files would win over the key file
                 pre += "".join("unset %s; " % v for v in hot[0])
+            if self.kind == "codex":
+                env["GLIMPSE_CODEX_HOME_SET"] = env["CODEX_HOME"]
+                pre += 'export CODEX_HOME="$GLIMPSE_CODEX_HOME_SET"; unset GLIMPSE_CODEX_HOME_SET; '
             if self.kind == "codex" and hot:
                 pass
             elif self.kind != "claude":
@@ -1626,12 +1897,15 @@ class Session:
         if self.screen is not None:
             self.screen = Screen(self.cols, self.rows)
         if self.kind == "codex":
-            self.tail = None       # a fresh codex writes a new rollout file (found by poll_tail)
-            self.transcript = None
+            # a fresh codex writes a new rollout file (found by poll_tail). A resumed one appends to the
+            # conversation's existing rollout: follow that file, and keep following it even when this process
+            # exits and the fallback below starts another one (codex can keep writing the same file).
+            if not (resume and self.agent_session_id and self.transcript):
+                self.tail = None
+                self.transcript = None
             if resume and self.agent_session_id:
-                # `codex resume` appends to the conversation's existing rollout
-                p = find_codex_rollout_by_id(self.agent_session_id)
-                if p:
+                p = find_codex_rollout_by_id(self.agent_session_id, self.codex_dir())
+                if p and p != self.transcript:
                     self.attach_rollout(p, import_history=not self.chat)
         set_nonblock(fd)
         set_cloexec(fd)
@@ -1920,6 +2194,18 @@ class Session:
         if cmds:
             self.type_busy = now() + delay
 
+    def conversation_exists(self):
+        """Is this session's claude / codex conversation on disk (so a failed resume was not "not found")?"""
+        tid = self.agent_session_id
+        if not tid or not ID_RE.match(tid):
+            return False
+        if self.kind == "codex":
+            return bool(find_codex_rollout_by_id(tid, self.codex_dir()))
+        if self.kind == "claude":
+            return bool(glob.glob(os.path.join(glob.escape(os.path.expanduser("~/.claude/projects")), "*",
+                                               glob.escape(tid) + ".jsonl")))
+        return False
+
     def on_exit(self, code):
         self.exit_code = code
         self.fd = None
@@ -1943,16 +2229,29 @@ class Session:
             resume, done = self.restart_req
             self._respawn(resume, done)
             return
-        if self.resumed_at and code not in (0, None, 126, 127) and not self.killed and now() - self.resumed_at < 20:
-            # `--resume` / `codex resume` failed right away (conversation not found, ...): start fresh instead.
-            # 126 / 127 is the shell saying it cannot run claude / codex at all (a half-finished upgrade): the
-            # conversation is fine, so keep its id and let a restart resume it once the program is back
+        if self.resumed_at and code not in (0, None, 126, 127) and not self.killed and now() - self.resumed_at < 20 \
+                and not self.conversation_exists():
+            # `--resume` / `codex resume` failed right away and the conversation is not on disk: start fresh.
+            # When it is there, the failure was something else (codex's ChatGPT login timing out, the network):
+            # the id is kept and the session ends in error below, so the next restart resumes the same conversation.
+            # 126 / 127 is the shell saying it cannot run claude / codex at all (a half-finished upgrade): kept too.
+            # The rollout found above stays attached: the fresh process can keep writing that same file, and
+            # dropping it here is what left a session's new messages out of the chat.
             self.resumed_at = None
             it = self.add_chat("system", tr("—— 无法恢复原对话，已开始新对话 ——"))
             if it:
                 self.d.send_subs(self, {"t": "chat", "sid": self.sid, "items": [it]})
             self.agent_session_id = None
             self._respawn(False, lambda err: None)
+            return
+        if self.resumed_at and code not in (0, None) and not self.killed and now() - self.resumed_at < 20:
+            # the resume failed but the conversation is on disk (conversation_exists() checked above): not
+            # "conversation not found", so the id stays. End the session in error so a restart retries it.
+            self.resumed_at = None
+            self.set_status("error", tr("恢复原对话失败 (code %s)", code), "error")
+            self.poll_tail()
+            self.event("error", tr("恢复原对话失败 (code %s)", code), self.preview or self.name)
+            self.d.send_subs(self, {"t": "session", "s": self.info()})
             return
         bad = code not in (0, None) and not self.killed
         self.set_status("error" if bad else "exited", "exit code %s" % code, "error" if bad else "done")
@@ -2100,7 +2399,7 @@ class Session:
         for d in objs:
             if isinstance(d, dict):
                 self.track_usage(d)
-                rows += [r for r in parse_codex_line(d) if not r[0].startswith("@")]
+                rows += self.codex_rows(d)
         new = [it for it in (self.add_chat(role, text, extra) for role, text, extra in rows[-RESUME_IMPORT:]) if it]
         if new:
             self.d.send_subs(self, {"t": "chat", "sid": self.sid, "items": new})
@@ -2174,6 +2473,22 @@ class Session:
             self.d.later(0.35 * k, lambda data=data: self.fd is not None and self.write(data))
         return keys
 
+    def codex_rows(self, d):
+        """Chat rows of one codex rollout line. The same message recorded twice in a row (a response item and
+        the item_completed event that repeats it, or a task_complete quoting the answer) becomes one row."""
+        rows = parse_codex_line(d)
+        out = []
+        for r in rows:
+            if r[0] in ("user", "assistant"):
+                key = codex_message_key(r[1])
+                if key and key == getattr(self, "_codex_said", None):
+                    continue                       # the same message, recorded a second way
+                self._codex_said = key
+            elif r[0] == "@done" and codex_message_key(r[1]) == getattr(self, "_codex_said", None):
+                r = ("@done", "", {})              # the answer is already a chat row; keep the turn-ended signal
+            out.append(r)
+        return out
+
     def is_history(self, d):
         """A transcript line written before this process started (claude replays the resumed file)."""
         t = iso_ts(d.get("timestamp"))
@@ -2184,11 +2499,11 @@ class Session:
             if self.kind == "codex" and self.fd is not None and now() - self.last_rollout_scan > 2:
                 self.last_rollout_scan = now()
                 if self.resumed_at and self.agent_session_id:
-                    p = find_codex_rollout_by_id(self.agent_session_id)
+                    p = find_codex_rollout_by_id(self.agent_session_id, self.codex_dir())
                     if p:
                         self.attach_rollout(p, import_history=not self.chat)
                 else:
-                    p = find_codex_rollout(self.cwd, self.spawned_at, self.d.taken_rollouts())
+                    p = find_codex_rollout(self.cwd, self.spawned_at, self.d.taken_rollouts(), self.codex_dir())
                     if p:
                         self.transcript = p
                         self.tail = Tail(p)
@@ -2200,7 +2515,7 @@ class Session:
             if not isinstance(d, dict):
                 continue
             self.track_usage(d)
-            rows = parse_claude_line(d) if self.tail_kind == "claude" else parse_codex_line(d)
+            rows = parse_claude_line(d) if self.tail_kind == "claude" else self.codex_rows(d)
             old = self.is_history(d)
             if self.tail_kind == "codex" and d.get("type") == "event_msg" and not old and \
                     (d.get("payload") or {}).get("type") == "task_started":
@@ -2360,35 +2675,164 @@ def toml_tables(text):
     return out
 
 
-def codex_hot_provider(argv, key_var):
-    """-c args that clone the active codex provider without env_key, reading the token from the key file
-    (placeholder "{KEYFILE}"); None when the active provider is not the one whose env_key we inject."""
-    if any(a in ("-p", "--profile") or a.startswith("--profile=") for a in argv) or \
-            any(a.replace(" ", "").startswith(("model_provider=", "model_providers.")) for a in argv):
-        return None                    # the user steers providers on the command line: leave it alone
-    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+# Codex binds a conversation to the provider id it started with (rollout session_meta.model_provider): resuming it
+# under another id fails ("Cannot change this thread's model provider"), and so does an id the config no longer
+# defines ("no longer configured"). A resumed session therefore always runs under the conversation's own id, defined
+# for the platform it runs on now. The built-in ids cannot be redefined, so a conversation started on the official
+# platform (id "openai") cannot move to a relay.
+CODEX_BUILTIN_PROVIDERS = ("openai",)
+CODEX_CHATGPT_PROVIDER = (("name", '"OpenAI"'), ("base_url", '"https://chatgpt.com/backend-api/codex"'),
+                          ("wire_api", '"responses"'), ("requires_openai_auth", "true"))
+PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _codex_db_provider(tid, home):
+    """threads.model_provider in codex's state database (state_<n>.sqlite, newest schema), read-only; None if absent.
+    Codex checks a resume against this, and it can differ from the rollout's session_meta (a conversation started
+    under one id and continued under another has the later one here)."""
+    import sqlite3
+    dbs = sorted(glob.glob(os.path.join(glob.escape(home), "state_*.sqlite")),
+                 key=lambda p: int(re.sub(r"\D", "", os.path.basename(p)) or 0))
+    for db in reversed(dbs):
+        try:
+            c = sqlite3.connect("file:%s?mode=ro" % db.replace("%", "%25").replace("?", "%3f").replace("#", "%23"),
+                                uri=True, timeout=2)
+            try:
+                row = c.execute("select model_provider from threads where id = ?", (tid,)).fetchone()
+            finally:
+                c.close()
+        except Exception:
+            continue
+        if row:
+            return row[0]
+    return None
+
+
+def codex_thread_provider(tid, home=None):
+    """The provider id a codex conversation is bound to, or None (unknown conversation / not recorded): codex's
+    thread database first, else the rollout's session_meta."""
+    if not (isinstance(tid, str) and ID_RE.match(tid)):
+        return None
+    home = home or codex_home()
+    v = _codex_db_provider(tid, home)
+    if not (isinstance(v, str) and PROVIDER_ID_RE.match(v)):
+        p = find_codex_rollout_by_id(tid, home)
+        v = (rollout_meta(p) or {}).get("model_provider") if p else None
+    return v if isinstance(v, str) and PROVIDER_ID_RE.match(v) else None
+
+
+def _codex_steers(argv):
+    """The user picks profiles / providers on the command line: leave providers alone."""
+    return any(a in ("-p", "--profile") or a.startswith("--profile=") for a in argv) or \
+        any(a.replace(" ", "").startswith(("model_provider=", "model_providers.")) for a in argv)
+
+
+def _codex_tables(home):
     try:
         with open(os.path.join(home, "config.toml"), errors="replace") as f:
-            t = toml_tables(f.read())
+            return toml_tables(f.read())
     except OSError:
+        return None
+
+
+def _codex_provider(argv, home):
+    """(provider id, {table: {key: raw value}}) of the active model_provider in home/config.toml, or None: no such
+    provider (the built-in OpenAI one), or the user steers providers on the command line (leave that alone)."""
+    if _codex_steers(argv):
+        return None
+    t = _codex_tables(home)
+    if t is None:
         return None
     pid = (t[""].get("model_provider") or "").strip().strip('"')
     sect = t.get("model_providers." + pid) or t.get('model_providers."%s"' % pid)
-    if not pid or not sect or "base_url" not in sect or sect.get("env_key", "").strip('"') != key_var \
-            or not re.match(r"^[A-Za-z0-9_-]+$", pid):
+    if not pid or not sect or "base_url" not in sect or not re.match(r"^[A-Za-z0-9_-]+$", pid):
         return None
-    new = pid + "-glimpse"
-    args = ["-c", 'model_provider="%s"' % new]
-    for k, v in sect.items():
-        if k not in ("env_key", "env_key_instructions", "experimental_bearer_token", "requires_openai_auth") \
-                and re.match(r"^[A-Za-z0-9_]+$", k):
-            args += ["-c", "model_providers.%s.%s=%s" % (new, k, v)]
+    out = {"": sect}
     for sub, vals in t.items():           # e.g. [model_providers.x.http_headers]
         pre = "model_providers.%s." % pid
         if sub.startswith(pre) and sub[len(pre):] not in ("auth",) and re.match(r"^[A-Za-z0-9_]+$", sub[len(pre):]):
-            for k, v in vals.items():
-                if re.match(r"^[A-Za-z0-9_-]+$", k):
-                    args += ["-c", "model_providers.%s.%s.%s=%s" % (new, sub[len(pre):], k, v)]
+            out[sub[len(pre):]] = vals
+    return pid, out
+
+
+def _codex_provider_args(new, tables, skip=()):
+    args = ["-c", 'model_provider="%s"' % new]
+    for sub, vals in tables.items():
+        for k, v in vals.items():
+            if sub == "" and k not in skip and re.match(r"^[A-Za-z0-9_]+$", k):
+                args += ["-c", "model_providers.%s.%s=%s" % (new, k, v)]
+            elif sub and re.match(r"^[A-Za-z0-9_-]+$", k):
+                args += ["-c", "model_providers.%s.%s.%s=%s" % (new, sub, k, v)]
+    return args
+
+
+def codex_relay_args(argv, home, name=None):
+    """-c args that make a session in the shared home use the provider of Glimpse's config home (乐玩云), env_key
+    and all: the platform is config, the conversations stay where they are. [] if that config names none.
+    name: the id to define it under (a resumed conversation's own id)."""
+    got = _codex_provider(argv, home)
+    return _codex_provider_args(name or got[0], got[1]) if got else []
+
+
+PROXY_VARS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+
+
+def system_proxy_env(run=None):
+    """macOS: the system HTTPS / HTTP proxy (System Settings > Network > Proxies) as HTTPS_PROXY / HTTP_PROXY /
+    NO_PROXY, {} when none is on or not on macOS. codex does not pick the system setting up by itself (measured
+    2026-12-11 with codex 0.172: with only the system proxy on, signing in to ChatGPT timed out; the same proxy
+    in HTTPS_PROXY reached it in 12 s). SOCKS is not used: an HTTP proxy is what every tool reads."""
+    if sys.platform != "darwin":
+        return {}
+    try:
+        import subprocess
+        out = (run or (lambda: subprocess.run(["scutil", "--proxy"], capture_output=True, text=True, timeout=5).stdout))()
+    except Exception:
+        return {}
+    out = out or ""
+    kv = dict(re.findall(r"^\s*(\w+) : (\S+)\s*$", out, re.M))
+    exc = re.search(r"ExceptionsList : <array> \{(.*?)\}", out, re.S)
+    hosts = re.findall(r"^\s*\d+ : (\S+)\s*$", exc.group(1), re.M) if exc else []
+
+    def url(kind):
+        host, port = kv.get(kind + "Proxy"), kv.get(kind + "Port")
+        if kv.get(kind + "Enable") != "1" or not host or not re.match(r"^[A-Za-z0-9.:\[\]-]+$", host) or \
+                not (port or "").isdigit():
+            return None
+        return "http://%s:%s" % (host, port)
+    https, http = url("HTTPS"), url("HTTP")
+    if not (https or http):
+        return {}
+    env = {"HTTPS_PROXY": https or http, "HTTP_PROXY": http or https}
+    no = [h for h in hosts if re.match(r"^[A-Za-z0-9.*/:_-]+$", h)]
+    env["NO_PROXY"] = ",".join(dict.fromkeys(["127.0.0.1", "localhost", "::1"] + [h.lstrip("*") for h in no]))
+    return env
+
+
+def codex_official_args(argv, bound, home):
+    """-c args for a conversation bound to a relay id that now runs on the official platform: that id becomes the
+    ChatGPT-login provider (the store's own definition of it if it has one). [] for the built-in ids."""
+    if not bound or bound in CODEX_BUILTIN_PROVIDERS or _codex_steers(argv):
+        return []
+    args = ["-c", 'model_provider="%s"' % bound]
+    t = _codex_tables(home) or {}
+    if "model_providers." + bound in t or 'model_providers."%s"' % bound in t:
+        return args
+    for k, v in CODEX_CHATGPT_PROVIDER:
+        args += ["-c", "model_providers.%s.%s=%s" % (bound, k, v)]
+    return args
+
+
+def codex_hot_provider(argv, key_var, home=None, name=None):
+    """-c args that clone the active codex provider without env_key, reading the token from the key file
+    (placeholder "{KEYFILE}"); None when the active provider is not the one whose env_key we inject.
+    name: the id to define it under (default "<id>-glimpse"; a resumed conversation's own id)."""
+    got = _codex_provider(argv, home or codex_home())
+    if not got or got[1][""].get("env_key", "").strip('"') != key_var:
+        return None
+    new = name or got[0] + "-glimpse"
+    args = _codex_provider_args(new, got[1], skip=("env_key", "env_key_instructions", "experimental_bearer_token",
+                                                   "requires_openai_auth"))
     args += ["-c", 'model_providers.%s.auth.command="/bin/cat"' % new,
              "-c", "model_providers.%s.auth.args=[\"{KEYFILE}\"]" % new,
              "-c", "model_providers.%s.auth.refresh_interval_ms=%d" % (new, CODEX_AUTH_REFRESH_MS)]
@@ -2426,6 +2870,9 @@ EN.update({
     "重启失败: %s": "Restart failed: %s",
     "已完成本轮": "Turn done",
     "—— 无法恢复原对话，已开始新对话 ——": "—— Couldn't resume the conversation; a new one started ——",
+    "恢复原对话失败 (code %s)": "Couldn't resume the conversation (code %s)",
+    "—— 这段对话是在 OpenAI 官方开始的，Codex 不允许换到乐玩云，按官方继续 ——": "—— This conversation started on OpenAI's platform and Codex won't move it to the relay; continuing on OpenAI ——",
+    "这段对话是在 OpenAI 官方开始的，Codex 不允许把它换到乐玩云。可以在乐玩云新开一个会话": "This conversation started on OpenAI's platform and Codex won't move it to the relay. Start a new relay session instead",
     "进程异常退出 (code %s)": "The process exited abnormally (code %s)",
     "进程已退出": "The process exited",
     "已连着出错 %d 次，还在自动继续": "%d errors in a row, still auto-continuing",
@@ -2460,6 +2907,8 @@ EN.update({
     "找不到 %s": "%s not found",
     "这台机器上没有扩展 %s": "No extension %s on this machine",
     "扩展不允许这个操作": "The extension does not allow this request",
+    "技能库现在连不上 hub": "The skill library cannot reach the hub right now",
+    "技能库没有回应": "The skill library did not answer",
     "无效的 init_cmds": "Invalid init_cmds",
     "无效的路径": "Invalid path",
     "路径不在会话目录内": "The path is outside the session folder",
@@ -2497,6 +2946,7 @@ EN.update({
     "无效的按键": "Invalid key",
     "无效的选项": "Invalid option",
     "无效的类型 %r": "Invalid type %r",
+    "无效的 Codex 目录: %s": "Invalid Codex home: %s",
     "codex debug models 超时": "codex debug models timed out",
     "codex debug models 失败: %s": "codex debug models failed: %s",
     "查询公网 IP 失败: %s": "Public IP lookup failed: %s",
@@ -2770,19 +3220,94 @@ class Extensions:
         self.d.background(work)
 
 
+# The skill library's MCP server (skill_save / skill_list / skill_get), run as `python3 -c SKILLS_MCP SOCK SID`
+# inside every claude / codex session. Like HOOK_RELAY it is inline code: a machine reached over ssh has no script
+# file and keeps none. Each tool call asks this machine's daemon, which hands it to the hub (the library lives in
+# the hub's data/skills.json). Python 3.8+, standard library only; ASCII only (codex takes it as a TOML string).
+SKILLS_MCP = r'''
+import json,os,socket,sys
+P,SID=sys.argv[1],sys.argv[2]
+def prop(**k):
+    return {"type":"object","properties":k}
+TOOLS=[
+ {"name":"skill_save","description":"Save a reusable prompt (a skill) to the Glimpse skill library, or update one. Call it when the user asks to save something as a skill. Pass id (from skill_list) to update; omit it to create. scope: global = every session, session = only this one.",
+  "inputSchema":dict(prop(name={"type":"string","description":"Short name, at most 80 characters"},
+   content={"type":"string","description":"The full text that is typed into a session later, at most 20000 characters"},
+   scope={"type":"string","enum":["global","session"]},id={"type":"string","description":"Skill id to update"}),required=["name","content"])},
+ {"name":"skill_list","description":"List the skills this session can use (id, name, scope, size; no content).","inputSchema":prop()},
+ {"name":"skill_get","description":"Read one skill with its full content.","inputSchema":dict(prop(id={"type":"string","description":"Skill id from skill_list"}),required=["id"])}]
+def ask(action,args):
+    s=socket.socket(socket.AF_UNIX);s.settimeout(30)
+    s.connect("\0"+P[1:] if P.startswith("@") else P)
+    if P.startswith("@") and hasattr(socket,"SO_PEERCRED"):
+        import struct
+        if struct.unpack("3i",s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))[1]!=os.getuid():
+            raise RuntimeError("foreign daemon")
+    s.sendall((json.dumps({"op":"skills","sid":SID,"action":action,"args":args})+"\n").encode("utf-8","replace"))
+    b=b""
+    while b"\n" not in b:
+        c=s.recv(65536)
+        if not c:break
+        b+=c
+    s.close()
+    r=json.loads(b.split(b"\n")[0] or b"{}")
+    if r.get("t")=="error":raise RuntimeError(r.get("msg") or "failed")
+    return r.get("data")
+def out(i,res=None,err=None):
+    m={"jsonrpc":"2.0","id":i}
+    if err:m["error"]=err
+    else:m["result"]=res
+    sys.stdout.write(json.dumps(m)+"\n");sys.stdout.flush()
+for ln in sys.stdin:
+    try:
+        q=json.loads(ln)
+    except ValueError:
+        continue
+    i,me,pa=q.get("id"),q.get("method"),q.get("params") or {}
+    if me=="initialize":
+        out(i,{"protocolVersion":pa.get("protocolVersion") or "2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"glimpse-skills","version":"1"}})
+    elif me=="tools/list":
+        out(i,{"tools":TOOLS})
+    elif me=="tools/call":
+        n=pa.get("name")
+        try:
+            if n not in ("skill_save","skill_list","skill_get"):raise RuntimeError("unknown tool %s"%n)
+            t=json.dumps(ask(n[6:],pa.get("arguments") or {}),ensure_ascii=False);e=False
+        except Exception as x:
+            t=json.dumps({"error":str(x)},ensure_ascii=False);e=True
+        out(i,{"content":[{"type":"text","text":t}],"isError":e})
+    elif me=="ping":
+        out(i,{})
+    elif i is not None:
+        out(i,err={"code":-32601,"message":"unknown method"})
+'''
+SKILL_TOOLS = ("skill_save", "skill_list", "skill_get")
+
+
 def skill_server_entry(s):
-    """MCP server entry for the built-in skill library (skill_save / skill_list / skill_get)."""
-    py = sys.executable or "python3"
-    return {"command": py, "args": [os.path.join(os.path.dirname(os.path.abspath(__file__)), "skill_server.py"),
-                                    "--sock", s.d.sock_name, "--sid", s.sid]}
+    """MCP server entry for the skill library: the inline server above, told this daemon's socket and the session."""
+    return {"command": sys.executable or "python3", "args": ["-c", SKILLS_MCP.strip(), s.d.sock_name, s.sid]}
+
+
+def skills_codex_args(s):
+    e = skill_server_entry(s)
+    return ["-c", "mcp_servers.skills.command=%s" % json.dumps(e["command"]),
+            "-c", "mcp_servers.skills.args=%s" % json.dumps(e["args"]),
+            "-c", "mcp_servers.skills.default_tools_approval_mode=\"approve\""]
+
+
+def skills_claude_allow(s):
+    """Pre-approved in claude's merged settings, so saving a skill never stops on a permission prompt."""
+    return ["mcp__skills__" + t for t in SKILL_TOOLS]
 
 
 SKILLS_PROMPT = (
-    "You have a Glimpse skill library (MCP server `skills`). Skills are reusable prompt snippets the user can "
-    "inject into any session. When the user asks to save something as a skill (\"save as skill\", \"save as skill\", "
-    "\"make this a skill\"), call skill_save with a short name and the full text. When they ask to update an "
-    "existing one, call skill_list to find its id, then skill_save with that id. Never invent skill content on "
-    "your own: only save what the user pointed at. Skills are plain text, no placeholders.")
+    "You have a Glimpse skill library (MCP server `skills`). Skills are reusable prompts the user picks from a list "
+    "in the app and sends to a session. When the user asks to save something as a skill (\"save this as a skill\", "
+    "\"make this a skill\", \"存成技能\"), call skill_save with a short name and the full text. To change an existing "
+    "one, call skill_list to find its id, then skill_save with that id. When the user asks you to use or follow a "
+    "saved skill by name, find it with skill_list and read it with skill_get. Never invent skill content on your own: "
+    "only save what the user pointed at. Skills are plain text, no placeholders.")
 
 
 def extension_args(s, memory, exts):
@@ -2797,7 +3322,7 @@ def extension_args(s, memory, exts):
         out = ["--mcp-config", json.dumps({"mcpServers": servers})] if servers else []
         return out + (["--append-system-prompt", "\n\n".join(prompts)] if prompts else [])
     if s.kind == "codex":
-        out = memory.codex_servers(s) + exts.codex_args(s)
+        out = memory.codex_servers(s) + exts.codex_args(s) + skills_codex_args(s)
         return out + (["-c", "developer_instructions=%s" % json.dumps("\n\n".join(prompts), ensure_ascii=False)]
                       if prompts else [])
     return []
@@ -2941,14 +3466,15 @@ class Memory:
                       if isinstance(v, dict) and isinstance(v.get("root"), str)}
         self.bound.update({k: v for v, k in self.roots.items()})
 
-    def exec_py(self, args, done, fail=None, timeout=MEMORY_TIMEOUT):
+    def exec_py(self, args, done, fail=None, timeout=MEMORY_TIMEOUT, env_extra=None):
         import subprocess
         cmd = [self.python()] + args
+        env = dict(os.environ, **env_extra) if env_extra else None
 
         def work():
             try:
                 r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
-                                   cwd=os.path.expanduser("~"))
+                                   cwd=os.path.expanduser("~"), env=env)
                 out, err = r.stdout.decode("utf-8", "replace"), None
                 if r.returncode != 0:
                     msg = r.stderr.decode("utf-8", "replace").strip().splitlines()
@@ -2958,8 +3484,9 @@ class Memory:
             self.d.bg_done.append((done, out, err))
         self.d.background(work)
 
-    def run(self, args, done, timeout=MEMORY_TIMEOUT):
-        """amem <args> against the store; done(parsed JSON or text, error)."""
+    def run(self, args, done, timeout=MEMORY_TIMEOUT, codex=None):
+        """amem <args> against the store; done(parsed JSON or text, error). `codex`: the CODEX_HOME AMem reads
+        codex conversations from (default: Glimpse's own)."""
         def parsed(out, err):
             if err:
                 done(None, err)
@@ -2968,7 +3495,9 @@ class Memory:
                 done(json.loads(out), None)
             except ValueError:
                 done(out, None)
-        self.exec_py(["-m", "agent_memory", "--store", self.store()] + args, parsed, timeout=timeout)
+        # AMem ingests codex conversations from $CODEX_HOME; one run reads one home
+        self.exec_py(["-m", "agent_memory", "--store", self.store()] + args, parsed, timeout=timeout,
+                     env_extra={"CODEX_HOME": codex or codex_home()})
 
     # --- per session
     def attach(self, s):
@@ -3044,7 +3573,15 @@ class Memory:
                 finished(None, err)
                 return
             self.bound[project] = root
-            self.run(["refresh", "--project", project, "--quiet", "--no-context"], finished, timeout=600)
+            queue = [codex_home()]
+
+            def step(_res=None, err=None):
+                if err or not queue:
+                    finished(_res, err)                      # all homes done, or one failed
+                    return
+                home = queue.pop(0)
+                self.run(["refresh", "--project", project, "--quiet", "--no-context"], step, timeout=600, codex=home)
+            step()
         if self.bound.get(project) == root:
             refresh()
         else:
@@ -3194,12 +3731,16 @@ def parse_codex_models(text):
     return {"models": models, "efforts": efforts, "modes": []}
 
 
-def run_login_shell(cmd, timeout):
+def run_login_shell(cmd, timeout, env_extra=None):
     """Run cmd through the user's login shell (PATH as in their terminal). Returns stdout text."""
     import subprocess
     shell = os.environ.get("SHELL") or "/bin/sh"
     env = {k: v for k, v in os.environ.items() if not k.startswith(STRIP_ENV)}
-    r = subprocess.run([shell, "-l", "-i", "-c", 'exec "$@"', "glimpse"] + cmd, stdin=subprocess.DEVNULL,
+    pre = ""
+    for k, v in (env_extra or {}).items():
+        env["GLIMPSE_X_" + k] = v                  # exported again after the rc files, like a session's key
+        pre += 'export %s="$GLIMPSE_X_%s"; unset GLIMPSE_X_%s; ' % (k, k, k)
+    r = subprocess.run([shell, "-l", "-i", "-c", pre + 'exec "$@"', "glimpse"] + cmd, stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=env,
                        cwd=os.path.expanduser("~"))
     if r.returncode != 0:
@@ -3673,6 +4214,8 @@ class Daemon:
         self.bg_done = []              # (callback, result, error) from worker threads, run in tick()
         self.memory = Memory(self)     # optional AMem integration (configured by the hub)
         self.ext = Extensions(self)    # optional extensions (vault-linker, ...), configured by the hub
+        self.skill_wait = {}           # id -> the skills MCP client waiting for the hub's answer
+        self.skill_seq = 0
 
     # --- plumbing
     def listen(self):
@@ -3849,7 +4392,8 @@ class Daemon:
             if s and s.fd is not None and s.kind in ("claude", "codex", "gemini") and s.agent_session_id:
                 rows.append({"sid": s.sid, "kind": s.kind, "cwd": s.cwd, "name": s.name, "argv": list(s.argv),
                              "key": s.key, "conv": s.agent_session_id, "auto_continue": s.auto_continue,
-                             "overrides": dict(s.overrides), "cols": s.cols, "rows": s.rows})
+                             "overrides": dict(s.overrides), "cols": s.cols, "rows": s.rows,
+                             "codex_home": s.codex_use if s.kind == "codex" else None})
         data = json.dumps({"v": 1, "sessions": rows, "memory": self.memory.cfg, "lang": LANG}, ensure_ascii=False)
         if data == getattr(self, "_saved", None):
             return
@@ -3893,7 +4437,7 @@ class Daemon:
                         key = None         # the key was removed from config.json: start without it
                 s = self.create(r["kind"], r.get("cwd"), r.get("name"), [str(a) for a in r.get("argv") or []],
                                 r.get("cols"), r.get("rows"), env, key if env else None, r.get("conv"),
-                                sid=r.get("sid"), overrides=r.get("overrides"))
+                                sid=r.get("sid"), overrides=r.get("overrides"), codex_use=r.get("codex_home"))
                 s.auto_continue = bool(r.get("auto_continue"))
                 it = s.add_chat("system", tr("—— Glimpse 守护进程已重启，已自动恢复这个对话 ——"))
                 if it:
@@ -3905,7 +4449,7 @@ class Daemon:
 
 
     def create(self, kind, cwd, name, args, cols, rows, env=None, key=None, resume_id=None, init_cmds=None,
-               sid=None, overrides=None, first_prompt=None):
+               sid=None, overrides=None, first_prompt=None, codex_use=None):
         """New session. With resume_id a session that already owns that conversation is reused:
         running -> returned as is, exited -> restarted in place (see create_or_reuse)."""
         if kind not in DEFAULT_PRESETS:
@@ -3919,7 +4463,7 @@ class Daemon:
                     raise RuntimeError(tr("这个对话已经在会话 %s 中运行", o.sid))
         argv = list(args) if args else list(DEFAULT_PRESETS[kind]["argv"])
         argv = [os.path.expanduser(a) if a.startswith("~/") else a for a in argv]
-        if args and kind != "shell" and argv[0] != kind and not os.path.isabs(argv[0]):
+        if args and kind != "shell" and argv[0] not in (kind, DEFAULT_PRESETS[kind]["argv"][0]) and not os.path.isabs(argv[0]):
             argv = DEFAULT_PRESETS[kind]["argv"] + argv   # args given without the program name
         cwd = os.path.abspath(os.path.expanduser(cwd or "~"))
         if not os.path.isdir(cwd):
@@ -3940,6 +4484,8 @@ class Daemon:
             s.first_prompt = first_prompt
         if kind == "codex" and isinstance(overrides, dict):
             s.overrides = {k: str(v) for k, v in overrides.items() if k in ("model", "effort", "approval", "sandbox") and v}
+        if kind == "codex" and codex_use in ("official", "glimpse"):
+            s.codex_use = codex_use
         if resume_id:
             s.agent_session_id = resume_id
         self.sessions[sid] = s          # before spawn: a resumed rollout is imported with send_subs etc.
@@ -3970,7 +4516,7 @@ class Daemon:
         if o is None:
             done(self.create(kind, m.get("cwd"), m.get("name"), m.get("args"), m.get("cols"), m.get("rows"),
                              m.get("env"), m.get("key"), resume_id, m.get("init_cmds"),
-                             first_prompt=m.get("first_prompt")), False, None)
+                             first_prompt=m.get("first_prompt"), codex_use=m.get("codex_home")), False, None)
             return
         if o.fd is not None:
             done(o, True, None)
@@ -4019,6 +4565,27 @@ class Daemon:
                         except OSError:
                             pass
             self.later(3, hard)
+
+    def skills_ask(self, c, m):
+        """The skills MCP server of a session wants the library, which lives on the hub: pass the request on and
+        answer that client when the hub does (op skills_reply)."""
+        if m.get("sid") not in self.sessions or m.get("action") not in ("list", "get", "save") \
+                or not isinstance(m.get("args"), dict):
+            self.send(c, {"t": "error", "msg": "bad skills request"})
+            return
+        if not any(h.kind == "hub" for h in self.clients):
+            self.send(c, {"t": "error", "msg": tr("技能库现在连不上 hub")})
+            return
+        self.skill_seq += 1
+        rid = self.skill_seq
+        self.skill_wait[rid] = c
+
+        def late():
+            c2 = self.skill_wait.pop(rid, None)
+            if c2:
+                self.send(c2, {"t": "error", "msg": tr("技能库没有回应")})
+        self.later(25, late)
+        self.broadcast({"t": "skills_req", "id": rid, "sid": m["sid"], "action": m["action"], "args": m["args"]})
 
     def type_text(self, s, text):
         text = text.replace("\r\n", "\n")
@@ -4294,7 +4861,8 @@ class Daemon:
 
         def work():
             try:
-                res, err = parse_codex_models(run_login_shell(list(cmd), MODELS_TIMEOUT)), None
+                res, err = parse_codex_models(run_login_shell(list(cmd), MODELS_TIMEOUT,
+                                                              {"CODEX_HOME": ensure_codex_conf()})), None
             except Exception as e:
                 import subprocess
                 res = None
@@ -4513,6 +5081,13 @@ class Daemon:
                         res, err = None, tr("测速失败: %s", clip(str(e) or type(e).__name__, 120))
                     self.bg_done.append((tested, res, err))
                 self.background(work)
+            elif op == "skills":
+                self.skills_ask(c, m)
+            elif op == "skills_reply":
+                c2 = self.skill_wait.pop(m.get("id"), None)
+                if c2:
+                    self.send(c2, {"t": "error", "msg": str(m["error"])} if m.get("error") else
+                              {"t": "skills", "data": m.get("data")})
             elif s is None:
                 if op in ("sub", "unsub", "in", "text", "resize", "kill", "forget", "rename", "ack", "replay", "auto_continue",
                           "approve", "restart", "control", "delete", "menu", "fs"):
@@ -4599,6 +5174,14 @@ class Daemon:
                 env = m.get("env")
                 if env is not None and not isinstance(env, dict):
                     raise RuntimeError("bad env")
+                home = m.get("codex_home")
+                if home is not None:
+                    if s.kind != "codex" or home not in ("official", "glimpse"):
+                        raise RuntimeError(tr("无效的 Codex 目录: %s", str(home)[:40]))
+                    if home == "glimpse" and codex_thread_provider(s.agent_session_id, s.codex_dir()) \
+                            in CODEX_BUILTIN_PROVIDERS:
+                        raise RuntimeError(tr("这段对话是在 OpenAI 官方开始的，Codex 不允许把它换到乐玩云。可以在乐玩云新开一个会话"))
+                    s.codex_use = home          # takes effect at the respawn below
 
                 n0 = s.restarts
 
@@ -5218,11 +5801,16 @@ KEY_ENV_DEFAULT = {"claude": "ANTHROPIC_AUTH_TOKEN", "codex": "OPENAI_API_KEY", 
 AGY_PATH = os.path.expanduser("~/.local/bin")   # agy installs here; ensure sessions find it
 
 
+_LAUNCH_HOME = None          # presets.codex.home of the last local_launch() ("glimpse" / "official" / None)
+
+
 def local_launch(kind, key_name=None):
     """Launch settings of this machine from config.json, like the hub uses them:
     (argv, key name or None, env {var: value} or None). key_name overrides the preset key, "none" = no key.
     Raises RuntimeError for an unknown key name. The key value is never printed."""
     base = list(DEFAULT_PRESETS[kind]["argv"])
+    global _LAUNCH_HOME
+    _LAUNCH_HOME = None
     cfg, pkey = {}, None
     try:
         with open(os.environ.get("GLIMPSE_CONFIG") or os.path.join(project_dir(), "config.json")) as f:
@@ -5236,6 +5824,7 @@ def local_launch(kind, key_name=None):
             pre = (mc.get("presets") or {}).get(kind)
             if isinstance(pre, dict):
                 pkey = pre.get("key")
+                _LAUNCH_HOME = pre.get("home") if pre.get("home") in ("glimpse", "official") else None
                 pre = pre.get("argv")
             if isinstance(pre, list):
                 base = [str(x) for x in pre]
@@ -5266,6 +5855,9 @@ def cmd_run(argv):
     ap.add_argument("-d", "--detach", action="store_true", help="do not attach this terminal")
     ap.add_argument("-r", "--resume", metavar="ID", help="continue this claude session id / codex thread id")
     ap.add_argument("-k", "--key", metavar="NAME", help="API key profile from config.json (none = no key)")
+    ap.add_argument("--codex-home", choices=("official", "glimpse"),
+                    help="codex: the official platform (default: OpenAI config and login) or glimpse = 乐玩云 (the relay provider "
+                         "of ~/.glimpse/codex-home/config.toml); both keep conversations in ~/.codex")
     extra = []
     if "--" in argv:                       # everything after -- goes to claude / codex untouched
         i = argv.index("--")
@@ -5282,16 +5874,19 @@ def cmd_run(argv):
     if a.kind != "shell":
         print("[glimpse] key: %s" % (key or "none (preset / environment default)"))
     full = (base + args) if (base or args) else None
-    start_session(a.kind, a.cwd, a.name, full, a.resume, env, key, a.detach)
+    start_session(a.kind, a.cwd, a.name, full, a.resume, env, key, a.detach, a.codex_home)
 
 
-def start_session(kind, cwd, name, full, resume, env, key, detach=False):
+def start_session(kind, cwd, name, full, resume, env, key, detach=False, codex_home_=None):
     """Create (or reuse, for a conversation that already has a session) and attach this terminal."""
     c = Conn(ensure_daemon())
     c.call({"op": "hello", "client": "cli"}, ("hello",))
     cols, rows = term_size()
-    m = c.call({"op": "create", "req": 1, "kind": kind, "cwd": cwd, "name": name, "args": full or None,
-                "cols": cols, "rows": rows, "resume_id": resume or None, "env": env, "key": key}, ("created",))
+    req = {"op": "create", "req": 1, "kind": kind, "cwd": cwd, "name": name, "args": full or None,
+           "cols": cols, "rows": rows, "resume_id": resume or None, "env": env, "key": key}
+    if kind == "codex":
+        req["codex_home"] = codex_home_ or os.environ.get("GLIMPSE_CODEX_MODE") or _LAUNCH_HOME or "official"
+    m = c.call(req, ("created",))
     if m.get("t") == "error":
         raise SystemExit("glimpse: " + m.get("msg", "error"))
     sid = m["s"]["sid"]

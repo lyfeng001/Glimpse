@@ -216,6 +216,7 @@ Glimpse 是一个 PWA。安装后从自己的图标全屏打开，没有浏览�
 
 - **Claude Code**：始终通过 `--settings` 文件启动。Glimpse 读取 preset 里你自己的 settings 文件，把选中的 Key 写进它的 `env`，再加上 Glimpse 的 hooks，合并成一个临时文件（`0600`，进程退出后删除）。Key 不会出现在进程环境变量或命令行参数里。
 - **Codex**：以环境变量的方式注入（相当于 `export OPENAI_API_KEY=...`），变量名在 `keys.env.codex` 里配置。注入发生在 shell 的 rc 文件执行之后，所以 `~/.bashrc` 里写死的旧 Key 不会把它覆盖。如果你的 Codex 需要额外参数（例如 `--no-daemon`），直接写进 `argv`。
+- **Codex 平台**：所有 Codex 会话的对话都存在 `~/.codex`（或你自己设的 `$CODEX_HOME`），和官方 Codex App 共用，所以同一段对话可以在官方平台（OpenAI 配置、ChatGPT 登录，默认）和中转之间切换。中转只是一份配置：它的 `model_provider` 写在 `~/.glimpse/codex-home/config.toml`（第一次使用时从 `~/.codex/config.toml` 复制，再改成指向中转），启动时用 `-c` 传给 `codex`。在新建会话里选「乐玩云」，或运行 `gli run codex --codex-home glimpse`，或在机器预设里设默认 `"presets": {"codex": {"home": "glimpse"}}`，也可以在会话菜单里切换。`GLIMPSE_CODEX_HOME` 可以移动中转配置的位置。旧版本把中转跑在那里的一整份 `~/.codex` 副本里；只在副本里继续过的对话会一次性合并回 `~/.codex`（两边各自继续过的，保留 `~/.codex` 的版本；副本留在磁盘上不删）。Codex 会把每段对话绑定在它开始时用的 provider 名字上，换名字就拒绝恢复，所以恢复时总是沿用这个名字：乐玩云开始的对话切到官方，名字不变，改成指向 ChatGPT 登录。内置的 `openai` 不能重新定义，所以在官方开始的对话换不到乐玩云，需要在乐玩云新开会话。
 
 **修改 config.json**：`keys` 和 `memory` 的修改几秒内自动生效，不用重启。`hub` 和 `machines` 的修改需要重启 `gli hub`（会话不会中断）。
 

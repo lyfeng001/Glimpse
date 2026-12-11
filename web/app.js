@@ -141,6 +141,9 @@ function sessMode(s) { const m = Object.assign({}, (s && s.mode) || {}); if (!m.
 function shortModel(m) { return String(m || '').replace(/^claude-/, '').replace(/-\d{8}$/, ''); }
 function wHead(w) { return '<div class="w-h">' + ic(w.icon) + esc(w.title) + '</div>'; }
 
+const AI_KINDS = ['claude', 'codex', 'gemini'];     // the session kinds that take a prompt (skills go to these)
+const SKP = { want: null, timer: 0 };         // a skill being fetched for the message box
+
 const WIDGETS = [
   {
     id: 'net', title: T('网络'), icon: 'wifi', scope: 'both',
@@ -401,20 +404,23 @@ const WIDGETS = [
     },
   },
   {
-    // Skills: inject a saved snippet into the session with one tap (session scope only)
+    // Skills: a tap puts the skill into the message box (edit, then send); the arrow sends it at once
     id: 'skills', title: T('技能库'), icon: 'sparkle', scope: 'session',
     render(ctx) {
-      const s = ctx.s; if (!s) return null;
-      const usable = (S.skills || []).filter((k) => (k.scope !== 'session' || k.session === s.sid) &&
-        (!k.visible_to || !k.visible_to.length || k.visible_to.includes(s.kind)));
-      if (!usable.length) return null;
+      const s = ctx.s; if (!s || !AI_KINDS.includes(s.kind)) return null;
+      const usable = usableSkills(s);
       const v = S.view;
-      const row = (k) => '<button type="button" class="w-tap" data-act="skill-inject" data-id="' + esc(k.id) +
-        '" data-m="' + esc(v ? v.m : '') + '" data-sid="' + esc(s.sid) + '" style="text-align:left">' +
-        '<span class="w-row"><span class="grow">' + esc(k.name) +
-        (k.scope === 'session' ? ' <span class="sub">' + T('会话') + '</span>' : '') + '</span></span></button>';
-      return wHead(this) + usable.slice(0, 5).map(row).join('') +
-        (usable.length > 5 ? '<div class="w-sub">+' + (usable.length - 5) + T(' 条') + '</div>' : '');
+      if (!usable.length) {
+        return wHead(this) + '<button type="button" class="w-tap" data-act="skill-all"><div class="w-sub" style="padding:6px 2px">' +
+          T('还没有技能。对 AI 说“把这个存成技能”，或点这里新建') + '</div></button>';
+      }
+      const row = (k) => '<div class="sk-row2"><button type="button" class="w-tap sk-row" data-act="skill-fill" data-id="' + esc(k.id) + '" aria-label="' + esc(T('放进输入框：') + k.name) + '">' +
+        '<span class="grow"><span class="sk-name">' + esc(k.name) + '</span>' +
+        (k.preview ? '<span class="w-sub sk-prev">' + esc(k.preview) + '</span>' : '') + '</span></button>' +
+        '<button type="button" class="sk-go" data-act="skill-inject" data-id="' + esc(k.id) + '" data-m="' + esc(v ? v.m : '') + '" data-sid="' + esc(s.sid) +
+        '" aria-label="' + esc(T('发送技能：') + k.name) + '">' + ic('send', 'xs') + '</button></div>';
+      return wHead(this) + '<div class="w-rows">' + usable.slice(0, 4).map(row).join('') + '</div>' +
+        '<button type="button" class="w-tap sk-more" data-act="skill-all"><span class="w-sub">' + T('全部 %a 个', { a: usable.length }) + '</span>' + ic('chev', 'xs') + '</button>';
     },
   },
   {
@@ -515,7 +521,11 @@ function openSheet(d) {
   if (!d.contains(document.activeElement) || document.activeElement.closest('.sh-head')) d.focus({ preventScroll: true });
   d.querySelector('.sh-body').scrollTop = 0;
 }
-function closeSheet(d) {
+const CLOSE_GUARD = new Map();       // dialog -> async () => boolean (false keeps it open)
+async function closeSheet(d, force) {
+  if (!d.open || d.classList.contains('closing')) return;
+  const guard = !force && CLOSE_GUARD.get(d);
+  if (guard && !(await guard())) { d.style.transform = ''; return; }
   if (!d.open || d.classList.contains('closing')) return;
   if (reduceMotion()) { d.close(); return; }
   d.classList.add('closing');
@@ -811,18 +821,12 @@ function onMsg(m) {
       break;
     }
     case 'restarted': if (RS.active && RS.m === m.m && RS.sid === m.sid) rsDone(m); break;
-    case 'skill': {
-      // hub responded to skill_get: cache content on the skill object so the detail view can show it
-      if (m.skill && m.skill.id) {
-        const idx = (S.skills || []).findIndex((x) => x.id === m.skill.id);
-        if (idx >= 0) S.skills[idx] = Object.assign({}, S.skills[idx], { _content: m.skill.content });
-        const pre = $('#sk-' + m.skill.id + ' pre'); if (pre) pre.textContent = m.skill.content || '';
-      }
+    case 'skill':          // skill_get: the content, for the editor
+      if (m.skill && m.skill.id) { skillFill(m.skill); skillPicked(m.skill); }
       break;
-    }
+    case 'skill_ok': onSkillOk(m); break;
     case 'todos_ok':
       renderHomeWidgets(); if (S.view) renderViewWidgets();
-      if ($('#dlg-todos').open) renderTodos();
       break;
     case 'key_balance_ok': toast(T('已保存'), '', null, 'done'); break;
     case 'project_workflow': onProjectWorkflow(m); break;
@@ -856,6 +860,10 @@ function onMsg(m) {
       if (m.op === 'models' && m.kind) { onModels(m, true); break; }
       if (m.op === 'vault_view') { onVaultErr(m); break; }
       if (/^sched_/.test(m.op || '')) { onSchedErr(m); break; }
+      if (m.op === 'skill_get' && SKP.want) { SKP.want = null; clearTimeout(SKP.timer); toast(T('技能库'), m.msg, null, 'error'); break; }
+      if (/^skill_/.test(m.op || '') && $('#dlg-skill').open) { SK.busy = false; SK.want = null; $('#sk-content').disabled = false; $('#sk-ok').disabled = false; $('#sk-err').textContent = m.msg; break; }
+      if (/^skill_/.test(m.op || '')) { toast(T('技能库'), m.msg, null, 'error'); break; }
+      if (/^todos_/.test(m.op || '')) { toast(T('待办'), m.msg, null, 'error'); break; }
       if (/^ext_/.test(m.op || '')) { EXT.busy = false; $('#ext-add-btn').disabled = false; toast(T('扩展'), m.msg, null, 'error'); break; }
       if ($('#dlg-new').open && !m.sid) { newBusy(false); $('#new-err').textContent = m.msg; }
       else if (ADOPT.busy && $('#dlg-adopt').open && !m.sid) { adoptFail(m.msg); }
@@ -1233,7 +1241,7 @@ function openSession(m, sid, fromRoute) {
   ensureTerm(); term.reset();
   const mode = (s && s.kind === 'shell') ? 'term' : (LS.getItem('glimpse.mode.' + m + '/' + sid) || LS.getItem('glimpse.mode') || 'chat');
   setMode(mode, true);
-  $('#input').value = draftGet(m, sid); autoGrow(); slashOpen(false);
+  $('#input').value = draftGet(m, sid); autoGrow(); slashOpen(false); skillPopOpen(false); SKP.want = null;
   renderView();
   renderOutbox();
   subscribe();
@@ -1320,6 +1328,9 @@ function renderView() {
   if (s.attention && document.visibilityState === 'visible') send({ op: 'ack', m: v.m, sid: v.sid });
   renderCard();
   $('#btn-slash').hidden = s.kind !== 'claude' && s.kind !== 'codex';
+  $('#btn-skill').hidden = !AI_KINDS.includes(s.kind);
+  if ($('#btn-skill').hidden && !$('#skill-pop').hidden) skillPopOpen(false);
+  else if (!$('#skill-pop').hidden) skillPopOpen(true);
   if (!!s.menu !== !!v.hadMenu) { v.hadMenu = !!s.menu; scheduleLive(); }
   renderViewWidgets();
   if ($('#dlg-more').open) fillMore();
@@ -1361,7 +1372,9 @@ for (const host of [$('#home-widgets'), $('#v-widgets')]) {
       else if (act.dataset.act === 'todos-new') openTodos(null, true);
       else if (act.dataset.act === 'todos-toggle') { send({ op: 'todos_toggle_done', id: act.dataset.id }); }
       else if (act.dataset.act === 'todos-del') { send({ op: 'todos_remove', id: act.dataset.id }); }
-      else if (act.dataset.act === 'skill-inject') { send({ op: 'skill_inject', id: act.dataset.id, m: act.dataset.m, sid: act.dataset.sid }); toast(T('已注入技能')); }
+      else if (act.dataset.act === 'skill-fill') skillPick(act.dataset.id);
+      else if (act.dataset.act === 'skill-all') skillPopOpen(true);
+      else if (act.dataset.act === 'skill-inject') { if (!send({ op: 'skill_inject', id: act.dataset.id, m: act.dataset.m, sid: act.dataset.sid })) toast(T('未连接到 hub'), '', null, 'error'); }
       return;
     }
     const au = e.target.closest('[data-au]');
@@ -2477,6 +2490,7 @@ function slashOpen(on) {
   if (on && !list) on = false;
   pop.hidden = !on; btn.setAttribute('aria-expanded', String(!!on)); btn.classList.toggle('on', !!on);
   if (!on) return;
+  if (typeof skillPopOpen === 'function' && !$('#skill-pop').hidden) skillPopOpen(false);
   pop.innerHTML = list.map(([c, d, fill]) => '<button type="button" role="menuitem" class="slash-it" data-cmd="' + esc(c) + '"' + (fill ? ' data-fill="1"' : '') + '>' +
     '<span class="mono">' + esc(c) + '</span><span class="sd">' + esc(d) + '</span></button>').join('');
   for (const b of $$('.slash-it', pop)) {
@@ -2489,9 +2503,58 @@ function slashOpen(on) {
     };
   }
 }
+// ---- skills in a session: the book button next to the composer lists every skill this session can use.
+// Tapping one puts its text into the message box (to edit before sending); the arrow on its right sends it at once.
+function usableSkills(s) {
+  return (S.skills || []).filter((k) => (k.scope !== 'session' || k.session === s.sid) &&
+    (!k.visible_to || !k.visible_to.length || k.visible_to.includes(s.kind)));
+}
+function skillPopOpen(on) {
+  const pop = $('#skill-pop'); const btn = $('#btn-skill');
+  const v = S.view; const s = v && session(v.m, v.sid);
+  if (on && !(s && AI_KINDS.includes(s.kind))) on = false;
+  pop.hidden = !on; btn.setAttribute('aria-expanded', String(!!on)); btn.classList.toggle('on', !!on);
+  if (!on) return;
+  slashOpen(false);
+  const list = usableSkills(s);
+  const row = (k) => '<div class="sk-pick" role="none"><button type="button" role="menuitem" class="slash-it sk-pick-main" data-skfill="' + esc(k.id) + '">' +
+    '<span class="sk-pick-name">' + esc(k.name) + '</span>' + (k.preview ? '<span class="sk-pick-prev">' + esc(k.preview) + '</span>' : '') + '</button>' +
+    '<button type="button" class="sk-go" data-sksend="' + esc(k.id) + '" aria-label="' + esc(T('发送技能：') + k.name) + '">' + ic('send', 'xs') + '</button></div>';
+  setHTML(pop, (list.length ? list.map(row).join('') :
+    '<div class="sk-pick-empty"><b>' + T('还没有技能') + '</b><span>' + T('对 AI 说「把这个存成技能」，或在设置里新建。') + '</span></div>') +
+    '<button type="button" role="menuitem" class="slash-it sk-pick-manage" data-skmanage>' + ic('gear', 'xs') + T('管理技能库') + '</button>');
+  for (const b of $$('[data-skfill]', pop)) { b.addEventListener('mousedown', (e) => e.preventDefault()); b.onclick = () => { skillPopOpen(false); skillPick(b.dataset.skfill); }; }
+  for (const b of $$('[data-sksend]', pop)) {
+    b.addEventListener('mousedown', (e) => e.preventDefault());
+    b.onclick = () => { skillPopOpen(false); if (!send({ op: 'skill_inject', id: b.dataset.sksend, m: v.m, sid: v.sid })) toast(T('未连接到 hub'), '', null, 'error'); };
+  }
+  $('[data-skmanage]', pop).onclick = () => { skillPopOpen(false); settingsPage('skills'); openSheet($('#dlg-settings')); };
+}
+function skillPick(id) {
+  // the text is fetched on demand (the list carries only a preview); skillPicked puts it into the message box
+  SKP.want = id; clearTimeout(SKP.timer);
+  if (!send({ op: 'skill_get', id })) { SKP.want = null; toast(T('未连接到 hub'), '', null, 'error'); return; }
+  SKP.timer = setTimeout(() => { if (SKP.want === id) { SKP.want = null; toast(T('技能库'), T('读取技能超时'), null, 'error'); } }, 8000);
+}
+function skillCommand(name) {
+  // a skill is a slash command, not its text: the session expands /skill <name> when it is sent
+  return '/skill ' + String(name || '').replace(/\s+/g, ' ').trim();
+}
+function skillPicked(k) {
+  if (SKP.want !== k.id) return;
+  SKP.want = null; clearTimeout(SKP.timer);
+  const inp = $('#input'); if (!S.view) return;
+  const cmd = skillCommand(k.name);
+  inp.value = inp.value.trim() ? inp.value.replace(/\s+$/, '') + '\n' + cmd : cmd;
+  autoGrow(); draftSave(); inp.focus({ preventScroll: true });
+  inp.setSelectionRange(inp.value.length, inp.value.length); inp.scrollTop = inp.scrollHeight;
+}
+$('#btn-skill').addEventListener('mousedown', (e) => e.preventDefault());
+$('#btn-skill').onclick = () => skillPopOpen($('#skill-pop').hidden);
 $('#btn-slash').addEventListener('mousedown', (e) => e.preventDefault());
 $('#btn-slash').onclick = () => slashOpen($('#slash-pop').hidden);
 document.addEventListener('click', (e) => { if (!$('#slash-pop').hidden && !e.target.closest('#slash-pop, #btn-slash')) slashOpen(false); });
+document.addEventListener('click', (e) => { if (!$('#skill-pop').hidden && !e.target.closest('#skill-pop, #btn-skill, [data-act="skill-all"]')) skillPopOpen(false); });
 
 // ------------------------------------------------------------------ input: quick keys + composer
 // ---- quick keys: user-configurable bar (Settings → 快捷键). Built-ins by id, plus custom keys {label, send}.
@@ -2620,8 +2683,11 @@ input.addEventListener('keydown', (e) => {
 // ------------------------------------------------------------------ more / rename / confirm
 function fillMore() {
   const v = S.view; const s = v && session(v.m, v.sid);
-  const ai = s && (s.kind === 'claude' || s.kind === 'codex');
+  const ai = s && (s.kind === 'claude' || s.kind === 'codex' || s.kind === 'gemini');
   $('#act-restart').hidden = !ai;
+  const cxHome = s && s.kind === 'codex' && s.codex_home;
+  $('#act-codex-home').hidden = !cxHome;
+  if (cxHome) $('#act-codex-home-sub').textContent = T('当前：') + (cxHome === 'glimpse' ? T('乐玩云') : T('OpenAI 官方')) + T(' · 切换会重启并恢复对话');
   $('#act-restart-sub').textContent = s ? T('当前：') + (s.key || T('默认')) + (s.can_resume ? T(' · 可恢复对话') : '') : '';
   $('#act-fit-sub').textContent = s ? T('当前 ') + s.cols + '×' + s.rows : '';
   $('#act-ac-row').hidden = !ai;
@@ -2767,6 +2833,10 @@ function fillNewDeps() {
   } else {
     $('#new-key-row').hidden = !ai || !S.keys.length;
   }
+  // codex: which platform. Both keep their conversations in ~/.codex; "glimpse" (乐玩云) only adds the relay's provider
+  const chRow = $('#new-codex-home-row');
+  chRow.hidden = kind !== 'codex';
+  if (kind === 'codex' && !chRow.dataset.touched) $('#new-codex-home').value = (mc && mc.presets && mc.presets.codex && mc.presets.codex.home) || 'official';
   // project workflow: only where the vault is (the hub's computer, vault-linker configured), for Claude / Codex
   const wf = ai && !!(mc && mc.vault);
   $('#new-wf-row').hidden = !wf;
@@ -2788,18 +2858,17 @@ function fillNewDeps() {
   // banner for gemini kind
   let gBanner = $('#new-gemini-note');
   if (!gBanner) {
-    const row = $('#new-key-row');
+    const row = $('#dlg-new .choice');
     if (row) {
       gBanner = document.createElement('p');
       gBanner.id = 'new-gemini-note';
-      gBanner.className = 'g-f';
-      gBanner.style.cssText = 'margin:4px var(--s4) 0;color:var(--accent);font-size:12.5px';
+      gBanner.className = 'new-note-card';
       row.after(gBanner);
     }
   }
   if (gBanner) {
     gBanner.hidden = kind !== 'gemini';
-    if (kind === 'gemini') gBanner.textContent = T('Gemini CLI 会话，通过代理访问 Google API');
+    if (kind === 'gemini') gBanner.innerHTML = ic('info', 'sm') + '<span>' + esc(T('用 Antigravity CLI（agy）运行。选 OAuth Key 会沿用电脑上 agy 的登录状态。')) + '</span>';
   }
   const rec = mc ? recentDirs(mc.id) : [];
   const cwd = $('#new-cwd');
@@ -2897,6 +2966,8 @@ function fillAdv(kind) {
     $('#new-sandbox-row').hidden = true;
     return;
   }
+  const effRow = $('#new-effort').closest('label');
+  if (effRow) effRow.hidden = false;
   fetchModels(m, kind);
   const cat = catalog(m, kind);
   // model: fetched list (label · id), "Other model id" reveals the free-text field
@@ -2935,6 +3006,7 @@ function openNew(mid) {
   for (const r of $$('#new-form input[name=kind]')) r.checked = r.value === kind;
   $('#new-cwd').dataset.touched = ''; $('#new-name').value = ''; $('#new-args').value = '';
   for (const id of ['#new-model', '#new-model-sel', '#new-effort', '#new-pmode', '#new-approval', '#new-sandbox']) $(id).value = '';
+  delete $('#new-codex-home-row').dataset.touched;
   $('#new-machine').value = '';
   $('#new-wf').checked = false; $('#new-wf-pub').checked = false;
   $('#new-wf-pub-row').hidden = true;
@@ -2993,6 +3065,7 @@ $('#new-form').addEventListener('submit', (e) => {
     if (model) msg.model = model;
     if (effort) msg.effort = effort;
     if (fKind === 'claude' && $('#new-pmode').value) msg.mode = $('#new-pmode').value;
+    if (kind === 'codex') msg.codex_home = $('#new-codex-home').value;
     if (kind === 'codex' && $('#new-approval').value) msg.approval = $('#new-approval').value;
     if (kind === 'codex' && $('#new-sandbox').value) msg.sandbox = $('#new-sandbox').value;
     if (!$('#new-wf-row').hidden && $('#new-wf').checked) {
@@ -3032,9 +3105,9 @@ function openRestart() {
   if ($('#dlg-more').open) closeSheet($('#dlg-more'));
   RS.active = false; RS.m = v.m; RS.sid = v.sid;
   const opts = [{ v: '', l: T('保持当前'), d: s.key ? T('继续使用 ') + s.key : T('使用默认配置') }]
-    .concat(S.keys.map((k) => ({ v: k.name, l: k.name, d: [k.name === s.key ? T('当前使用中') : '', keyUsageText(k)].filter(Boolean).join(' · '),
+    .concat(S.keys.filter((k) => s.kind === 'gemini' ? k.kind === 'gemini' : k.kind !== 'gemini').map((k) => ({ v: k.name, l: k.name, d: [k.name === s.key ? T('当前使用中') : '', keyUsageText(k)].filter(Boolean).join(' · '),
       u: k.usage })))
-    .concat([{ v: '__new', l: T('输入新的 Key'), d: T('临时使用或保存到列表') }]);
+    .concat(s.kind !== 'gemini' ? [{ v: '__new', l: T('输入新的 Key'), d: T('临时使用或保存到列表') }] : []);
   $('#rs-keys').innerHTML = opts.map((o, i) => '<label class="cell radio"><input type="radio" name="rskey" value="' + esc(o.v) + '"' + (i === 0 ? ' checked' : '') + '>' +
     '<span class="grow">' + esc(o.l) + (o.d ? '<div class="sub">' + esc(o.d) + '</div>' : '') + keyUsageBars(o.u) + '</span>' + ic('check', 'chk') + '</label>').join('');
   send({ op: 'key_usage' });                       // refresh the numbers while the sheet is open
@@ -3051,6 +3124,14 @@ function openRestart() {
   setTimeout(() => openSheet($('#dlg-restart')), $('#dlg-more').open ? 230 : 0);
 }
 $('#act-restart').onclick = openRestart;
+$('#act-codex-home').onclick = async () => {
+  const v = S.view; const s = v && session(v.m, v.sid); if (!s || s.kind !== 'codex') return;
+  const to = s.codex_home === 'glimpse' ? 'official' : 'glimpse';
+  const label = to === 'glimpse' ? T('乐玩云') : T('OpenAI 官方');
+  if (!await confirmSheet(T('切换到来源：') + label, T('会话会重启，并接着原来的对话继续。'), T('切换'), null, 'primary')) return;
+  closeSheet($('#dlg-more'));
+  if (!send({ op: 'restart', m: v.m, sid: v.sid, codex_home: to, resume: true })) toast(T('未连接'), '', null, 'error');
+};
 // ---- session actions → 启用项目工作流: set the project up now, restart (resume) once the turn is over, so the
 // session starts with the vault tools. GitHub: asked here, not silently.
 const WF = {};          // "m/sid" -> {stage: 'setup' | 'restart', publish}
@@ -3155,11 +3236,12 @@ function renderAdopt() {
   }
   if (!ADOPT.items.length) {
     host.innerHTML = ('<div class="cell"><span class="grow sub" style="margin:0;white-space:normal">' + T('没有找到最近的')) + (ADOPT.kind ? ' ' + KIND[ADOPT.kind] + ' ' : SP) +
-      (T('对话记录（Claude 读取 ~/.claude/projects，Codex 读取最近 14 天的 ~/.codex/sessions）。') + '</span></div>');
+      (T('对话记录（Claude 读取 ~/.claude/projects，Codex 读取最近 14 天的 ~/.codex/sessions，乐玩云和官方共用）。') + '</span></div>');
     return;
   }
   host.innerHTML = ADOPT.items.map((it, i) => '<button type="button" class="cell hitem" data-i="' + i + '">' +
     '<span class="grow"><span class="h-r1"><span class="tag ' + esc(it.kind) + '">' + esc(KIND[it.kind] || it.kind) + '</span>' +
+    (it.kind === 'codex' && it.home === 'glimpse' ? '<span class="tag">' + T('乐玩云') + '</span>' : '') +
     (it.active ? ('<span class="pill waiting"><span class="dot waiting" aria-hidden="true"></span>' + T('可能仍在运行') + '</span>') : '') +
     '<span class="h-time">' + esc(ago(it.updated)) + '</span></span>' +
     '<span class="h-title">' + esc(it.title || T('（无标题）')) + '</span>' +
@@ -3175,6 +3257,7 @@ async function adoptPick(it, btn) {
     T('，否则两个进程同时写同一段对话会分叉。'), T('已关闭，继续接管')))) return;
   const d = phoneDims();
   const msg = { op: 'create', m: mc.id, kind: it.kind, cwd: it.cwd || mc.default_cwd || '~', resume_id: it.id, name: '', extra: [], key: null, cols: d.cols, rows: d.rows };
+  if (it.kind === 'codex' && it.home) msg.codex_home = it.home;     // continue on the platform it last ran on
   if (!send(msg)) { adoptFail(T('未连接到 hub')); return; }
   ADOPT.busy = true; $('#adopt-err').textContent = '';
   for (const b of $$('#adopt-list .hitem')) b.disabled = true;
@@ -3187,6 +3270,7 @@ function adoptFail(msg) {
   $('#adopt-err').textContent = msg || T('失败');
   if (ADOPT.items) renderAdopt(); else { ADOPT.items = []; renderAdopt(); }
 }
+$('#new-codex-home').addEventListener('change', () => { $('#new-codex-home-row').dataset.touched = '1'; });
 $('#new-adopt').onclick = openAdopt;
 $('#adopt-machine').onchange = adoptLoad;
 $('#adopt-refresh').onclick = adoptLoad;
@@ -3869,101 +3953,85 @@ function renderSettingsMemory() {
   }).join(''));
   for (const b of $$('[data-mem]', $('#set-mem'))) b.onclick = () => openMemory(b.dataset.mem);
 }
+// ---- settings → 技能库: the list; a skill opens in its own sheet (content fetched on demand: skill_get)
+const SK = { id: null, busy: false, want: null, snap: '' };
+function skForm() {
+  return JSON.stringify([$('#sk-name').value.trim(), $('#sk-content').value, $$('#sk-form [data-sk-kind]').filter((b) => b.checked).map((b) => b.dataset.skKind)]);
+}
+function skDirty() { return !SK.busy && SK.want == null && skForm() !== SK.snap; }
+const SK_KINDS = ['claude', 'codex', 'gemini'];
+function skillWhere(k) {
+  const v = k.visible_to && k.visible_to.length ? k.visible_to : SK_KINDS;
+  return v.length === SK_KINDS.length ? '<span class="tag">' + T('所有类型') + '</span>' : v.map((x) => '<span class="tag ' + esc(x) + '">' + esc(KIND[x] || x) + '</span>').join('');
+}
 function renderSettingsSkills() {
   const all = S.skills || [];
-  const v = S.view;
-  const curSid = v ? v.sid : null;
-  const curMid = v ? v.m : null;
-  const curSession = curSid && curMid ? session(curMid, curSid) : null;
-
-  // --- add form ---
-  const addForm =
-    '<div class="sk-new">' +
-      '<div class="lbl">' + T('名称') + '</div>' +
-      '<input id="sk-new-name" class="text-input" placeholder="' + T('例：代码审查规范') + '" maxlength="80">' +
-      '<div class="lbl">' + T('内容') + '</div>' +
-      '<textarea id="sk-new-content" class="text-input" placeholder="' + T('注入到会话的提示词文字…') + '" rows="5" maxlength="20000"></textarea>' +
-      '<div class="sk-scope-row">' +
-        '<label><input type="radio" name="sk-new-scope" value="global" checked> ' + T('全局') + '</label>' +
-        '<label><input type="radio" name="sk-new-scope" value="session"> ' + T('当前会话') + '</label>' +
-      '</div>' +
-      '<button type="button" class="btn primary block" id="btn-sk-add">' + ic('plus') + T('添加技能') + '</button>' +
-    '</div>';
-
-  // --- skill cards ---
-  let cards = '';
-  if (!all.length) {
-    cards = '<div class="sk-empty">' + T('暂无技能，添加第一个吧') + '</div>';
-  } else {
-    cards = all.map((s) => {
-      const scopeBadge = s.scope === 'global'
-        ? '<span class="sk-badge">' + T('全局') + '</span>'
-        : '<span class="sk-badge sess">' + T('会话') + '</span>';
-      const visBadge = (s.visible_to || []).map((x) => '<span class="sk-badge">' + esc(x) + '</span>').join('');
-      const preview = s._content ? s._content.replace(/\n/g, ' ').slice(0, 80) + (s._content.length > 80 ? '…' : '') : T('点击查看内容');
-      const contentArea = s._content !== undefined
-        ? '<div class="sk-content">' + esc(s._content) + '</div>'
-        : '<button type="button" class="btn sm ghost" data-sk-load="' + esc(s.id) + '">' + ic('refresh') + T('加载内容') + '</button>';
-      const injectBtn = curSession
-        ? '<button type="button" class="btn sm primary" data-act="skill-inject" data-id="' + esc(s.id) + '" data-m="' + esc(curMid) + '" data-sid="' + esc(curSid) + '">' + ic('send') + T('注入') + '</button>'
-        : '';
-      return '<div class="sk-card">' +
-        '<div class="sk-card-head" data-sk-view="' + esc(s.id) + '">' +
-          '<div style="flex:1;min-width:0">' +
-            '<div class="sk-name">' + esc(s.name) + '</div>' +
-            '<div class="sk-meta">' + scopeBadge + visBadge + '</div>' +
-            '<div class="sk-preview">' + esc(preview) + '</div>' +
-          '</div>' +
-          ic('down') +
-        '</div>' +
-        '<div class="sk-body" id="sk-' + esc(s.id) + '" hidden>' +
-          contentArea +
-          '<div class="sk-acts">' +
-            injectBtn +
-            '<button type="button" class="btn sm danger" data-sk-del="' + esc(s.id) + '">' + ic('trash') + T('删除') + '</button>' +
-          '</div>' +
-        '</div>' +
-      '</div>';
-    }).join('');
-  }
-
-  setHTML($('#set-skills'),
-    '<div class="g-h">' + T('新建技能') + '</div>' +
-    '<div style="padding:0 var(--s4) var(--s4)">' + addForm + '</div>' +
-    '<div class="g-h">' + T('已有技能') + ' <span class="sub" style="font-weight:400">' + (all.length ? '(' + all.length + ')' : '') + '</span></div>' +
-    '<div style="padding:0 var(--s4) var(--s4)">' + cards + '</div>'
-  );
-
-  const addBtn = $('#btn-sk-add');
-  if (addBtn) addBtn.onclick = () => {
-    const name = ($('#sk-new-name').value || '').trim();
-    const content = ($('#sk-new-content').value || '').trim();
-    const scope = ($$('#set-skills input[name=sk-new-scope]').find((r) => r.checked) || {}).value || 'global';
-    if (!name || !content) return;
-    send({ op: 'skill_add', name, content, scope, session: scope === 'session' ? curSid : null });
-    $('#sk-new-name').value = ''; $('#sk-new-content').value = '';
-  };
-
-  for (const b of $$('[data-sk-view]', $('#set-skills'))) {
-    b.onclick = () => {
-      const id = b.dataset.skView; const detail = $('#sk-' + id);
-      if (!detail) return;
-      const wasHidden = detail.hidden; detail.hidden = !wasHidden;
-      const chevron = b.querySelector('.ic:last-child');
-      if (chevron) chevron.style.transform = wasHidden ? 'rotate(180deg)' : '';
-      if (!wasHidden) return;
-      const sk = (S.skills || []).find((x) => x.id === id);
-      if (sk && sk._content !== undefined) return;
-      send({ op: 'skill_get', id });
-    };
-  }
-
-  for (const b of $$('[data-sk-del]', $('#set-skills'))) {
-    b.onclick = () => { if (confirm(T('确认删除？'))) send({ op: 'skill_remove', id: b.dataset.skDel }); };
-  }
-  for (const b of $$('[data-sk-load]', $('#set-skills'))) {
-    b.onclick = () => send({ op: 'skill_get', id: b.dataset.skLoad });
-  }
+  const h = all.map((k) => {
+    const sess = k.scope === 'session';
+    return '<button type="button" class="cell sk-item" data-skill="' + esc(k.id) + '"><span class="cell-ic" style="background:' + (sess ? '#5E5CE6' : '#0A6EBD') + '" aria-hidden="true">' + ic('slash') + '</span>' +
+      '<span class="grow"><span class="sk-top"><b class="sk-title">' + esc(k.name) + '</b>' + (k.chars ? '<span class="sk-chars">' + k.chars + T(' 字') + '</span>' : '') + '</span>' +
+      (k.preview ? '<span class="sk-prev2">' + esc(k.preview) + '</span>' : '') +
+      '<span class="sk-tags">' + (sess ? '<span class="tag">' + ic('link', 'xs') + T('仅一个会话') + '</span>' : '') + skillWhere(k) + '</span></span>' +
+      '<svg class="ic chev" aria-hidden="true"><use href="#i-chev"/></svg></button>';
+  }).join('');
+  setHTML($('#set-skills'), '<div class="group">' + (h || '<div class="cell"><span class="grow sub">' + T('还没有技能') + '</span></div>') + '</div>');
+  for (const b of $$('[data-skill]', $('#set-skills'))) b.onclick = () => openSkill(b.dataset.skill);
+}
+function skillCount() {
+  const n = $('#sk-content').value.length; const el = $('#sk-count');
+  el.textContent = n.toLocaleString() + ' / 20,000 ' + T('字'); el.classList.toggle('warn', n > 18000);
+}
+function skillFill(k) {
+  // the editor's content field once skill_get answered (a skill being typed into is left alone)
+  if (SK.want !== k.id) return;
+  SK.want = null;
+  const c = $('#sk-content'); c.value = k.content || ''; c.disabled = false; skillCount();
+  SK.snap = skForm();                      // what was loaded is the baseline for "unsaved changes"
+}
+function openSkill(id) {
+  const k = id ? (S.skills || []).find((x) => x.id === id) : null;
+  SK.id = k ? k.id : null; SK.busy = false; SK.want = null;
+  $('#dlg-sk-title').textContent = k ? T('编辑技能') : T('新建技能');
+  $('#sk-name').value = k ? k.name : '';
+  const c = $('#sk-content'); c.value = ''; c.disabled = false;
+  c.placeholder = T('例如：审查这次改动：先找正确性问题，再看边界情况和测试；每条问题给出文件和行号');
+  if (k) { SK.want = k.id; c.disabled = true; c.placeholder = T('读取中…'); send({ op: 'skill_get', id: k.id }); }
+  const vis = k && k.visible_to && k.visible_to.length ? k.visible_to : SK_KINDS;
+  for (const b of $$('#sk-form [data-sk-kind]')) b.checked = vis.includes(b.dataset.skKind);
+  const owner = k && k.scope === 'session' ? allSessions().find(([, s]) => s.sid === k.session) : null;
+  $('#sk-scope-f').textContent = k && k.scope === 'session' ? T('只在会话 %a 里显示', { a: owner ? (owner[1].name || k.session) : k.session }) : '';
+  $('#sk-del-g').hidden = !k; $('#sk-err').textContent = ''; $('#sk-ok').disabled = false;
+  skillCount();
+  SK.snap = skForm();
+  openSheet($('#dlg-skill'));
+  if (!k) setTimeout(() => $('#sk-name').focus(), 300);
+}
+CLOSE_GUARD.set($('#dlg-skill'), async () => !skDirty() || await confirmSheet(T('放弃修改？'), T('改动还没有保存。'), T('放弃')));
+$('#btn-skill-new').onclick = () => openSkill(null);
+$('#sk-content').addEventListener('input', skillCount);
+$('#sk-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (SK.busy || SK.want) return;
+  const name = $('#sk-name').value.trim(); const content = $('#sk-content').value.trim();
+  const visible = $$('#sk-form [data-sk-kind]').filter((b) => b.checked).map((b) => b.dataset.skKind);
+  const miss = !name ? '#sk-name' : !content ? '#sk-content' : null;
+  if (miss) { $('#sk-err').textContent = T('请填写名称和内容'); $(miss).focus(); return; }
+  if (!visible.length) { $('#sk-err').textContent = T('至少选择一种会话类型'); return; }
+  const old = SK.id && (S.skills || []).find((x) => x.id === SK.id);
+  const msg = { op: SK.id ? 'skill_update' : 'skill_add', id: SK.id, name, content, visible_to: visible,
+    scope: old ? old.scope : 'global', session: old ? old.session : null };
+  if (!send(msg)) { $('#sk-err').textContent = T('未连接到 hub'); return; }
+  SK.busy = true; $('#sk-ok').disabled = true;
+});
+$('#sk-del').onclick = async () => {
+  if (!SK.id) return;
+  const k = (S.skills || []).find((x) => x.id === SK.id);
+  if (!await confirmSheet(T('删除技能'), T('删除“%a”？', { a: k ? k.name : '' }), T('删除'), null, 'danger')) return;
+  if (send({ op: 'skill_remove', id: SK.id })) { SK.busy = true; closeSheet($('#dlg-skill'), true); }
+};
+function onSkillOk(m) {
+  if (m.op === 'skill_inject') { toast(T('已发送技能'), m.name || '', null, 'done'); return; }
+  if ($('#dlg-skill').open && SK.busy) { SK.busy = false; closeSheet($('#dlg-skill'), true); toast(T('已保存'), '', null, 'done'); }
 }
 function memMeter(ov) {
   if (!ov.budget) return '';
@@ -4004,7 +4072,9 @@ function openMemory(m) {
 }
 
 // ---- todos sheet -----------------------------------------------------------
-const TODOS = { tab: 'open', editId: null };   // tab: 'open' | 'done'
+// tab: 'open' | 'done' | 'archived'. A todo being edited keeps its edit box when the list changes underneath it
+// (another device added one): the box is only rebuilt when it is opened or closed, never while typing.
+const TODOS = { tab: 'open', editId: null, draft: '', pendingScroll: false, bound: false };
 function openTodos(id, startNew) {
   if (id) TODOS.editId = id;
   renderTodos(startNew);
@@ -4015,169 +4085,153 @@ function todoDur(secs) {
   if (secs < 86400) return Math.floor(secs / 3600) + T('小时');
   return Math.floor(secs / 86400) + T('天');
 }
+function sessLabel(s) { return (s && s.name) ? s.name.replace(/^(claude|codex|gemini) · /, '') : ''; }
 function sessName(sid) {
   if (!sid) return '';
   const s = S.machines.flatMap((mc) => mc.sessions || []).find((x) => x.sid === sid);
-  return (s && s.name) ? s.name.replace(/^claude · |^codex · /, '') : sid;
+  return s ? sessLabel(s) : T('已删除的会话');
+}
+function todoSessions() {
+  return S.machines.flatMap((mc) => (mc.sessions || []).filter((s) => s.kind !== 'shell').map((s) => ({ m: mc.id, sid: s.sid, label: sessLabel(s) || s.sid, kind: s.kind })));
+}
+function todoSend(o) {
+  if (!send(o)) { toast(T('待办'), T('未连接到 hub'), null, 'error'); return false; }
+  return true;
+}
+function todoRow(t, curSid) {
+  const dur = todoDur(t.duration);
+  const editing = TODOS.editId === t.id;
+  const gone = t.session && !S.machines.some((mc) => (mc.sessions || []).some((x) => x.sid === t.session));
+  const chip = t.session
+    ? '<button type="button" class="td-chip' + (gone ? ' gone' : '') + '" data-open-sess="' + esc(t.session) + '"' + (gone ? ' disabled' : '') + '>' + ic('link', 'xs') + '<span>' + esc(sessName(t.session)) + '</span></button>'
+    : '';
+  const meta = (dur || chip) ? '<div class="td-meta">' + (dur ? '<span class="td-dur">' + ic('history', 'xs') + esc(dur) + '</span>' : '') + chip + '</div>' : '';
+  let panel = '';
+  if (editing) {
+    const sessOpts = todoSessions().map((x) => '<option value="' + esc(x.sid) + '"' + (x.sid === t.session ? ' selected' : '') + '>' + esc(x.label) + '</option>').join('');
+    panel = '<form class="td-edit" data-edit-form="' + esc(t.id) + '">' +
+      '<input class="td-edit-title" name="title" value="' + esc(t.title) + '" maxlength="300" enterkeyhint="done" aria-label="' + T('标题') + '">' +
+      '<label class="td-edit-row"><span class="td-edit-lbl">' + T('关联会话') + '</span>' +
+        '<select class="td-sess-sel" name="session"><option value="">' + T('不关联') + '</option>' + sessOpts + '</select></label>' +
+      '<div class="td-edit-acts">' +
+        '<button type="submit" class="btn sm primary">' + T('保存') + '</button>' +
+        '<button type="button" class="btn sm ghost" data-todo-cancel>' + T('取消') + '</button>' +
+        (t.done ? '' : '<button type="button" class="btn sm ghost" data-todo-hide="' + esc(t.id) + '">' + (t.hidden ? T('取消归档') : T('归档')) + '</button>') +
+        '<button type="button" class="btn sm danger" data-todo-del="' + esc(t.id) + '" aria-label="' + T('删除') + '">' + ic('trash') + '</button>' +
+      '</div></form>';
+  }
+  return '<div class="td-card' + (editing ? ' editing' : '') + (t.done ? ' is-done' : '') + '" data-id="' + esc(t.id) + '">' +
+    '<div class="td-row">' +
+      '<button type="button" class="td-check' + (t.done ? ' done' : '') + '" data-todo-toggle="' + esc(t.id) + '" role="checkbox" aria-checked="' + (t.done ? 'true' : 'false') +
+        '" aria-label="' + esc(T('完成') + '：' + t.title) + '"><span class="td-circle">' + (t.done ? ic('check') : '') + '</span></button>' +
+      '<div class="td-body" data-todo-edit="' + esc(t.id) + '">' +
+        '<span class="td-title">' + esc(t.title) + '</span>' + meta +
+      '</div>' +
+      '<button type="button" class="td-chev" data-todo-edit="' + esc(t.id) + '" aria-expanded="' + (editing ? 'true' : 'false') + '" aria-label="' + esc(T('编辑') + '：' + t.title) + '">' + ic('chev', 'xs') + '</button>' +
+    '</div>' + panel + '</div>';
 }
 function renderTodos(autoNew) {
   const all = S.todos || [];
   const v = S.view;
   const curSid = v ? v.sid : null;
   const tab = TODOS.tab;
-  const list = tab === 'open' ? all.filter((t) => !t.done && !t.hidden)
-                               : all.filter((t) => t.done);
   const host = $('#todos-body');
-
-  const rowHtml = (t) => {
-    const dur = todoDur(t.duration);
-    const editing = TODOS.editId === t.id;
-    const sessBtn = t.session
-      ? '<button type="button" class="td-sess" data-open-sess="' + esc(t.session) + '">' + ic('link', 'xs') + esc(sessName(t.session)) + '</button>'
-      : '';
-    const sessOptions = () => {
-      const all = S.machines.flatMap((mc) => (mc.sessions || []).filter((s) => s.kind !== 'shell').map((s) => ({ sid: s.sid, label: (s.name || s.sid).replace(/^claude · |^codex · /, '') })));
-      return all.map((x) => '<option value="' + esc(x.sid) + '"' + (x.sid === t.session ? ' selected' : '') + '>' + esc(x.label) + '</option>').join('');
-    };
-    const sessLinkWidget = t.session
-      ? '<button type="button" class="td-sess" data-unlink="' + esc(t.id) + '">' + ic('link', 'xs') + esc(sessName(t.session)) + ' ×</button>'
-      : (curSid
-        ? '<button type="button" class="td-sess" data-link-sess="' + esc(t.id) + '">' + ic('plus', 'xs') + T('关联当前会话') + '</button>'
-        : '<select class="td-sess-sel" data-link-sel="' + esc(t.id) + '"><option value="">' + T('不关联') + '</option>' + sessOptions() + '</select>');
-    const editPanel = editing ? (
-      '<div class="td-edit">' +
-        '<input class="td-edit-title" value="' + esc(t.title) + '" data-edit-id="' + esc(t.id) + '" maxlength="300">' +
-        '<div class="td-edit-row">' +
-          '<span class="td-edit-lbl">' + T('关联会话') + '</span>' +
-          sessLinkWidget +
-        '</div>' +
-        '<div class="td-edit-acts">' +
-          '<button type="button" class="btn sm primary" data-save-id="' + esc(t.id) + '">' + T('保存') + '</button>' +
-          '<button type="button" class="btn sm ghost" data-todo-hide="' + esc(t.id) + '" style="color:var(--text-2)">' + (t.hidden ? T('显示') : T('归档')) + '</button>' +
-          '<button type="button" class="btn sm danger" data-todo-del="' + esc(t.id) + '">' + ic('trash') + '</button>' +
-        '</div>' +
-      '</div>'
-    ) : '';
-    return '<div class="td-row-wrap' + (editing ? ' editing' : '') + '">' +
-      '<div class="td-row">' +
-        '<button type="button" class="td-check' + (t.done ? ' done' : '') + '" data-todo-toggle="' + esc(t.id) + '" aria-label="' + T('完成') + '"><span class="td-circle">' +
-          (t.done ? ic('check') : '') +
-        '</span></button>' +
-        '<div class="td-body" data-todo-edit="' + esc(t.id) + '">' +
-          '<div class="td-title' + (t.done ? ' done' : '') + '">' + esc(t.title) + '</div>' +
-          ((dur || t.session) ? '<div class="td-meta">' + (dur ? '<span class="td-dur">' + ic('history', 'xs') + esc(dur) + '</span>' : '') + sessBtn + '</div>' : '') +
-        '</div>' +
-        '<button type="button" class="td-more" data-todo-edit="' + esc(t.id) + '" aria-label="' + T('编辑') + '">' + ic('more') + '</button>' +
-      '</div>' +
-      editPanel +
-    '</div>';
+  const lists = {
+    open: all.filter((t) => !t.done && !t.hidden),
+    done: all.filter((t) => t.done).sort((a, b) => (b.done_at || 0) - (a.done_at || 0)),
+    archived: all.filter((t) => !t.done && t.hidden),
   };
-
-  const rows = list.length ? list.map(rowHtml).join('') : '<div class="td-empty">' + (tab === 'open' ? T('暂无待办') : T('还没有已完成的待办')) + '</div>';
-
-  const openCount = all.filter((t) => !t.done && !t.hidden).length;
-  const doneCount = all.filter((t) => t.done).length;
-  const tabs = '<div class="td-tabs">' +
-    '<button type="button" class="td-tab' + (tab === 'open' ? ' on' : '') + '" data-todo-tab="open">' + T('待办') +
-      (openCount ? ' <span class="td-count">' + openCount + '</span>' : '') + '</button>' +
-    '<button type="button" class="td-tab' + (tab === 'done' ? ' on' : '') + '" data-todo-tab="done">' + T('已完成') +
-      (doneCount ? ' <span class="td-count">' + doneCount + '</span>' : '') + '</button>' +
-  '</div>';
-
-  // Add bar at bottom (Todoist style)
-  const addBar = tab === 'open' ? (
-    '<div class="td-add">' +
-      '<span class="td-add-ic">' + ic('plus') + '</span>' +
-      '<input id="todo-new-input" placeholder="' + T('添加任务…') + '" maxlength="300" enterkeyhint="done">' +
-    '</div>'
-  ) : '';
-
-  setHTML(host, tabs + '<div class="td-list">' + rows + '</div>' + addBar);
-
-  // tab switch
-  for (const b of $$('[data-todo-tab]', host)) b.onclick = () => { TODOS.tab = b.dataset.todoTab; TODOS.editId = null; renderTodos(); };
-
-  // add on Enter — use addEventListener to avoid iOS IME onkeydown issues
-  const inp = $('#todo-new-input');
-  if (inp) {
-    if (autoNew) setTimeout(() => inp.focus(), 50);
-    inp.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter' || e.isComposing) return;
-      e.preventDefault();
-      const title = inp.value.trim(); if (!title) return;
-      send({ op: 'todos_add', title, session: curSid || null });
-      inp.value = '';
-    });
+  const list = lists[tab];
+  if (TODOS.editId && !all.some((t) => t.id === TODOS.editId)) TODOS.editId = null;       // deleted elsewhere
+  // a box that is being typed in is left alone: only a changed tab / list rebuilds the rows around it
+  const typing = host.contains(document.activeElement) && document.activeElement.classList.contains('td-edit-title');
+  const empty = {
+    open: [T('没有待办'), T('在下面输入，按回车添加')],
+    done: [T('还没有完成的待办'), T('勾选一条待办，它会出现在这里')],
+    archived: [T('没有归档的待办'), T('归档的待办不再占用待办列表，可以随时取消归档')],
+  }[tab];
+  const rows = list.length ? list.map((t) => todoRow(t, curSid)).join('') :
+    '<div class="td-empty"><span class="td-empty-ic">' + ic(tab === 'open' ? 'check-c' : tab === 'done' ? 'check' : 'inbox') + '</span><b>' + empty[0] + '</b><span>' + empty[1] + '</span></div>';
+  const tabBtn = (k, label) => '<button type="button" class="td-tab' + (tab === k ? ' on' : '') + '" role="tab" aria-selected="' + (tab === k ? 'true' : 'false') + '" data-todo-tab="' + k + '">' + label +
+    (lists[k].length ? '<span class="td-count">' + lists[k].length + '</span>' : '') + '</button>';
+  const tabs = '<div class="td-tabs" role="tablist">' + tabBtn('open', T('待办')) + tabBtn('done', T('已完成')) +
+    (lists.archived.length || tab === 'archived' ? tabBtn('archived', T('归档')) : '') + '</div>';
+  const addBar = tab === 'open' ? '<form class="td-add" id="todo-add-form"><span class="td-add-ic">' + ic('plus') + '</span>' +
+    '<input id="todo-new-input" placeholder="' + T('添加待办…') + '" maxlength="300" enterkeyhint="done" autocomplete="off" aria-label="' + T('添加待办') + '">' +
+    '<button type="submit" class="td-add-go" aria-label="' + T('添加') + '">' + ic('return') + '</button></form>' : '';
+  const keep = $('#todo-new-input');
+  const draft = keep ? keep.value : TODOS.draft;
+  const html = tabs + '<div class="td-list" id="td-list">' + rows + '</div>' + addBar;
+  if (typing) {
+    // update everything except the open edit box: rows before / after it, the tabs and the counts
+    const list_ = $('#td-list', host); const box = list_ && $('.td-card.editing', list_);
+    const tmp = document.createElement('div'); tmp.innerHTML = html;
+    const next = $('.td-card.editing', tmp);
+    if (box && next) {
+      const scroll = list_.scrollTop;
+      const keepBox = box;
+      $('.td-tabs', host).replaceWith($('.td-tabs', tmp));
+      const fresh = $('#td-list', tmp);
+      $('.td-card.editing', fresh).replaceWith(keepBox);
+      list_.replaceChildren(...fresh.childNodes);
+      list_.scrollTop = scroll;
+      bindTodos(host);
+      return;
+    }
   }
-
-  // toggle done
-  for (const b of $$('[data-todo-toggle]', host)) b.onclick = (e) => { e.stopPropagation(); send({ op: 'todos_toggle_done', id: b.dataset.todoToggle }); };
-
-  // expand/collapse edit panel
-  for (const b of $$('[data-todo-edit]', host)) b.onclick = () => {
-    TODOS.editId = TODOS.editId === b.dataset.todoEdit ? null : b.dataset.todoEdit;
-    renderTodos();
-  };
-
-  // session jump
-  for (const b of $$('[data-open-sess]', host)) b.onclick = (e) => {
-    e.stopPropagation();
-    const sid = b.dataset.openSess;
-    const mc = S.machines.find((m) => (m.sessions || []).some((x) => x.sid === sid));
-    if (mc) { closeSheet($('#dlg-todos')); openSession(mc.id, sid); }
-  };
-
-  // save edit
-  for (const b of $$('[data-save-id]', host)) b.onclick = () => {
-    const tid = b.dataset.saveId;
-    const inp2 = host.querySelector('[data-edit-id="' + CSS.escape(tid) + '"]');
-    const title = (inp2 && inp2.value.trim()) || '';
-    if (!title) return;
-    send({ op: 'todos_update', id: tid, title });
-    TODOS.editId = null;
-    renderTodos();   // optimistic: close panel immediately, state broadcast will re-render
-  };
-
-  // link current session
-  for (const b of $$('[data-link-sess]', host)) b.onclick = () => {
-    if (curSid) {
-      send({ op: 'todos_update', id: b.dataset.linkSess, session: curSid });
-      TODOS.editId = null;
-      renderTodos();
+  const scroll = $('#td-list', host) ? $('#td-list', host).scrollTop : 0;
+  host._h = null; host.innerHTML = html;
+  const nl = $('#td-list', host);
+  nl.scrollTop = TODOS.pendingScroll ? nl.scrollHeight : scroll;
+  TODOS.pendingScroll = false;
+  const inp = $('#todo-new-input');
+  if (inp) { inp.value = draft; if (autoNew) setTimeout(() => inp.focus(), 50); }
+  const eb = $('.td-edit-title', host);
+  if (eb && TODOS.focusEdit) { TODOS.focusEdit = false; setTimeout(() => { eb.focus(); eb.setSelectionRange(eb.value.length, eb.value.length); }, 30); }
+  bindTodos(host);
+}
+// one delegated handler set per render target; rows are rebuilt, the host is not
+function bindTodos(host) {
+  if (TODOS.bound) return;
+  TODOS.bound = true;
+  host.addEventListener('click', (e) => {
+    const t = e.target.closest('[data-todo-tab],[data-todo-toggle],[data-todo-edit],[data-open-sess],[data-todo-cancel],[data-todo-hide],[data-todo-del]');
+    if (!t) return;
+    const d = t.dataset;
+    if (d.todoTab) { TODOS.tab = d.todoTab; TODOS.editId = null; renderTodos(); return; }
+    if (d.todoToggle) { e.stopPropagation(); TODOS.editId = TODOS.editId === d.todoToggle ? null : TODOS.editId; todoSend({ op: 'todos_toggle_done', id: d.todoToggle }); return; }
+    if (d.todoEdit) { TODOS.editId = TODOS.editId === d.todoEdit ? null : d.todoEdit; TODOS.focusEdit = !!TODOS.editId; renderTodos(); return; }
+    if (d.todoCancel) { TODOS.editId = null; renderTodos(); return; }
+    if (d.openSess) {
+      const mc = S.machines.find((m) => (m.sessions || []).some((x) => x.sid === d.openSess));
+      if (mc) { closeSheet($('#dlg-todos')); openSession(mc.id, d.openSess); }
+      return;
     }
-  };
-
-  // link via select (no current session — pick from list)
-  for (const sel of $$('[data-link-sel]', host)) sel.onchange = () => {
-    const tid = sel.dataset.linkSel;
-    const sid = sel.value || null;
-    send({ op: 'todos_update', id: tid, session: sid });
-    TODOS.editId = null;
-    renderTodos();
-  };
-
-  // unlink session
-  for (const b of $$('[data-unlink]', host)) b.onclick = () => {
-    send({ op: 'todos_update', id: b.dataset.unlink, session: null });
-    TODOS.editId = null;
-    renderTodos();
-  };
-
-  // hide/show — close panel too
-  for (const b of $$('[data-todo-hide]', host)) b.onclick = () => {
-    send({ op: 'todos_toggle_hidden', id: b.dataset.todoHide });
-    TODOS.editId = null;
-    renderTodos();
-  };
-
-  // delete — close panel immediately
-  for (const b of $$('[data-todo-del]', host)) b.onclick = () => {
-    if (confirm(T('确认删除？'))) {
-      send({ op: 'todos_remove', id: b.dataset.todoDel });
-      TODOS.editId = null;
-      renderTodos();
+    if (d.todoHide) { if (todoSend({ op: 'todos_toggle_hidden', id: d.todoHide })) { TODOS.editId = null; } return; }
+    if (d.todoDel) {
+      const id = d.todoDel; const item = (S.todos || []).find((x) => x.id === id);
+      confirmSheet(T('删除待办'), T('删除“%a”？', { a: item ? item.title : '' }), T('删除'), null, 'danger').then((ok) => {
+        if (ok && todoSend({ op: 'todos_remove', id })) { TODOS.editId = null; }
+      });
     }
-  };
+  });
+  host.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const f = e.target;
+    if (f.id === 'todo-add-form') {
+      const inp = $('#todo-new-input'); const title = inp.value.trim(); if (!title) return;
+      const v = S.view;
+      if (todoSend({ op: 'todos_add', title, session: v ? v.sid : null })) { inp.value = ''; TODOS.draft = ''; TODOS.pendingScroll = true; inp.focus(); }
+      return;
+    }
+    if (f.dataset.editForm) {
+      const title = f.elements.title.value.trim();
+      if (!title) { f.elements.title.focus(); return; }
+      const sess = f.elements.session.value || null;
+      if (todoSend({ op: 'todos_update', id: f.dataset.editForm, title, session: sess })) { TODOS.editId = null; renderTodos(); }
+    }
+  });
+  host.addEventListener('input', (e) => { if (e.target.id === 'todo-new-input') TODOS.draft = e.target.value; });
 }
 
 const KIND_NAMES = { message: T('对话'), tool_call: T('工具调用'), tool_result: T('工具输出'), document: T('文档'), memory: T('记忆') };
@@ -4585,7 +4639,7 @@ function refreshOpenSheets() {
   if ($('#dlg-settings').open) {
     renderSettingsMachines(); renderKeyPage(); renderSettingsNav();
     if (!$('#set-ext').contains(document.activeElement)) renderExtPage();     // not while typing a setting
-    renderSchedPage();
+    renderSchedPage(); renderSettingsSkills();
     $('#set-hubver').textContent = S.hub && S.hub.version ? S.hub.version : '—';
   }
   if ($('#dlg-new').open) {
@@ -4595,6 +4649,7 @@ function refreshOpenSheets() {
   }
   if ($('#dlg-more').open) fillMore();
   if ($('#dlg-ctl').open) renderCtl();
+  if ($('#dlg-todos').open) renderTodos();
 }
 $('#btn-settings').onclick = () => { settingsPage('main'); renderSettings(); openSheet($('#dlg-settings')); };
 $('#opt-hide-exited').onchange = (e) => { S.hideExited = e.target.checked; LS.setItem('glimpse.hideExited', S.hideExited ? '1' : '0'); renderHome(); };

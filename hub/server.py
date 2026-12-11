@@ -88,6 +88,7 @@ HUB_LANG = ["zh"]            # the current hub.language (set by Hub from its con
 EN = {
     "这台机器的 agent 版本较旧，需要更新": "This machine's agent is too old for this; update it",
     "无效的 %s: %s": "Invalid %s: %s",
+    "无效的 Codex 目录: %s": "Invalid Codex home: %s",
     "设备": "Device",
     "主机格式不对：只能是 ~/.ssh/config 里的 Host 名或 user@host":
         "Invalid host: use a Host name from ~/.ssh/config or user@host",
@@ -117,6 +118,16 @@ EN = {
     "无效的文件内容": "Invalid file content",
     "无效的操作": "Invalid operation",
     "无效的值: %s": "Invalid value: %s",
+    "这个技能不适用于当前会话类型": "This skill isn't enabled for this kind of session",
+    "这个技能只属于另一个会话": "This skill belongs to another session",
+    "技能内容不能为空": "A skill needs some content",
+    "技能不存在": "No such skill",
+    "待办不存在": "No such to-do",
+    "机器不存在": "No such machine",
+    "无效的 Key": "Invalid key",
+    "Gemini 会话需要 Gemini Key": "A Gemini session needs a Gemini key",
+    "Gemini Key 不能与其他 Key 互换（协议不同）": "A Gemini key cannot be swapped with other keys (different protocol)",
+    "没有名为 %s 的技能": "No skill named %s",
     "会话不存在": "No such session",
     "无效的回答": "Invalid answer",
     "无效的选项": "Invalid option",
@@ -168,6 +179,7 @@ CERT_RENEW = 12 * 3600
 HOST_RE = re.compile(r"^[A-Za-z0-9_.@:-]+$")
 ARG_RE = re.compile(r"^[A-Za-z0-9_.:/\[\]@+=-]{1,120}$")   # model / effort / mode values that go on argv
 RESUME_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+SKILL_CMD_RE = re.compile(r"^/skill[ \t]+(\S[^\n]*?)[ \t]*$", re.M)   # a whole line: /skill <name> (not /skills)
 EXT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 SCHED_FIELDS = {"name": "名称", "cron": "时间", "machine": "机器", "kind": "类型", "cwd": "目录", "prompt": "任务内容",
                 "model": "模型", "effort": "推理强度", "mode": "模式", "task": "任务"}
@@ -217,6 +229,7 @@ def build_argv(kind, base, msg):
             # map to agy --mode
             mode_map = {"never": "auto", "always": "accept-edits", "on-request": "accept-edits"}
             argv += ["--mode", mode_map.get(val("approval"), "accept-edits")]
+        # trust is handled via ~/.gemini/trustedFolders.json + GEMINI_CLI_TRUST_WORKSPACE in env
     elif kind == "codex":
         if val("model"):
             argv += ["-m", val("model")]
@@ -227,6 +240,21 @@ def build_argv(kind, base, msg):
         if val("sandbox"):
             argv += ["-s", val("sandbox")]
     return argv
+
+
+CODEX_HOMES = ("glimpse", "official")
+
+
+def codex_home_of(preset, msg):
+    """Which platform a codex session runs on: the phone's choice, else the machine preset's `home`, else "official"
+    (the OpenAI config and ChatGPT login). "glimpse" (乐玩云) adds the relay provider of ~/.glimpse/codex-home/config.toml;
+    both keep their conversations in ~/.codex."""
+    for v in (msg.get("codex_home"), (preset or {}).get("home")):
+        if v in CODEX_HOMES:
+            return v
+        if v not in (None, ""):
+            raise ValueError(tr("无效的 Codex 目录: %s", str(v)[:40]))
+    return "official"
 
 
 def init_cmds(kind, msg):
@@ -521,7 +549,9 @@ class Hub:
         """Skills list without content (content served on-demand via skill_get)."""
         return [{"id": s["id"], "name": s["name"], "scope": s["scope"],
                  "session": s.get("session"), "visible_to": s.get("visible_to", []),
-                 "created_at": s.get("created_at"), "updated_at": s.get("updated_at")}
+                 "created_at": s.get("created_at"), "updated_at": s.get("updated_at"),
+                 "chars": len(s.get("content") or ""),
+                 "preview": (s.get("content") or "").replace("\n", " ")[:80]}
                 for s in self.skills]
 
     async def skills_op(self, p, op, msg):
@@ -536,7 +566,8 @@ class Hub:
             item = next((s for s in self.skills if s.get("id") == sid), None)
             if not item:
                 raise ValueError(tr("技能不存在"))
-            updated = SK.check(dict(item, **{k: v for k, v in msg.items() if k != "op"}))
+            updated = SK.check(dict(item, **{k: msg[k] for k in ("name", "content", "scope", "session", "visible_to")
+                                             if k in msg}))
             self.skills = [updated if s.get("id") == sid else s for s in self.skills]
             self._save_skills()
             self.state_dirty.set()
@@ -556,17 +587,67 @@ class Hub:
             item = next((s for s in self.skills if s.get("id") == sid), None)
             if not item:
                 raise ValueError(tr("技能不存在"))
-            m_id = msg.get("m")
-            m = self.machines.get(m_id)
+            m = self.machines.get(msg.get("m"))
             if not m:
                 raise ValueError(tr("机器不存在"))
             session_sid = msg.get("sid")
-            if not m.sessions.get(session_sid):
+            sess = m.sessions.get(session_sid)
+            if not sess:
                 raise ValueError(tr("会话不存在"))
+            if sess.get("kind") not in (item.get("visible_to") or SK.KINDS):
+                raise ValueError(tr("这个技能不适用于当前会话类型"))
+            if item.get("scope") == "session" and item.get("session") != session_sid:
+                raise ValueError(tr("这个技能只属于另一个会话"))
             m.write({"op": "text", "sid": session_sid, "text": item["content"]})
-            p.send({"t": "skill_ok", "op": op, "id": sid})
+            p.send({"t": "skill_ok", "op": op, "id": sid, "name": item["name"]})
         else:
             p.send({"t": "error", "msg": "unknown skills op %s" % op})
+
+    def skill_usable(self, k, m, sid):
+        """A session sees the global skills and its own, for its kind."""
+        kind = (m.sessions.get(sid) or {}).get("kind")
+        return (k.get("scope") != "session" or k.get("session") == sid) and \
+            (not kind or kind in (k.get("visible_to") or SK.KINDS))
+
+    def expand_skill_commands(self, m, sid, text):
+        """A message line that is exactly `/skill <name>` becomes that skill's text, so the composer can put a short
+        command in the box and the AI still gets the full prompt. A session-scoped skill wins over a global one of
+        the same name; a name nothing answers to is an error rather than a literal command the AI would not know."""
+        if (m.sessions.get(sid) or {}).get("kind") not in SK.KINDS:
+            return text                      # a shell has no skills; its lines are its own
+        def one(mt):
+            want = " ".join(mt.group(1).split()).casefold()
+            hits = [k for k in self.skills
+                    if " ".join(k["name"].split()).casefold() == want and self.skill_usable(k, m, sid)]
+            if not hits:
+                raise ValueError(tr("没有名为 %s 的技能", mt.group(1).strip()))
+            return max(hits, key=lambda k: k.get("scope") == "session")["content"]
+        return SKILL_CMD_RE.sub(one, text) if isinstance(text, str) else text
+
+    def skills_for_agent(self, m, sid, action, args):
+        """What a session's skills MCP server asked for (list / get / save), as the data it returns to the AI.
+        A session sees the global skills and its own, for its kind; ValueError text goes back to the AI."""
+        def mine(k):
+            return self.skill_usable(k, m, sid)
+        if action == "list":
+            return {"skills": [{"id": k["id"], "name": k["name"], "scope": k["scope"], "chars": len(k.get("content") or "")}
+                               for k in self.skills if mine(k)]}
+        k = next((k for k in self.skills if k.get("id") == args.get("id") and mine(k)), None)
+        if action == "get":
+            if not k:
+                raise ValueError(tr("技能不存在"))
+            return {"id": k["id"], "name": k["name"], "content": k["content"], "scope": k["scope"]}
+        if args.get("id") and not k:
+            raise ValueError(tr("技能不存在"))
+        if not str(args.get("content") or "").strip():
+            raise ValueError(tr("技能内容不能为空"))
+        scope = args.get("scope") if args.get("scope") in ("global", "session") else (k or {}).get("scope", "global")
+        item = SK.check(dict(k or {}, name=args.get("name"), content=args.get("content"), scope=scope,
+                             session=sid if scope == "session" else None))
+        self.skills = [item if s2.get("id") == item["id"] else s2 for s2 in self.skills] if k else self.skills + [item]
+        self._save_skills()
+        self.state_dirty.set()
+        return {"saved": True, "id": item["id"], "name": item["name"], "scope": item["scope"]}
 
     def sched_tasks(self):
         return [x for x in self.cfg.get("schedules") or [] if isinstance(x, dict) and isinstance(x.get("id"), str)]
@@ -645,15 +726,18 @@ class Hub:
         try:
             kind = x["kind"]
             preset = self.preset(m, kind)
-            argv = build_argv(kind, list(preset.get("argv") or [kind]), x)
+            argv = build_argv(kind, list(preset.get("argv") or (["agy"] if kind == "gemini" else [kind])), x)
             key = preset.get("key")
             if KB.mode_of(self.cfg) == "least_used":
                 key = self.best_key() or key
             env = self.env_for(kind, key) if key else None
             stamp = datetime.datetime.fromtimestamp(slot or time.time()).strftime("%m-%d %H:%M")
-            res = await m.call({"op": "create", "kind": kind, "cwd": x["cwd"], "name": "%s · %s" % (x["name"], stamp),
-                                "args": argv, "env": env, "key": key if env else None, "cols": 100, "rows": 32,
-                                "first_prompt": x["prompt"], "init_cmds": init_cmds(kind, x)}, timeout=60)
+            req = {"op": "create", "kind": kind, "cwd": x["cwd"], "name": "%s · %s" % (x["name"], stamp),
+                   "args": argv, "env": env, "key": key if env else None, "cols": 100, "rows": 32,
+                   "first_prompt": x["prompt"], "init_cmds": init_cmds(kind, x)}
+            if kind == "codex":
+                req["codex_home"] = codex_home_of(preset, x)
+            res = await m.call(req, timeout=60)
             if res.get("t") != "created":
                 raise ValueError(agent_error(res, tr("创建失败")))
             s = res["s"]
@@ -752,6 +836,8 @@ class Hub:
         for kind in ("claude", "codex", "gemini", "shell"):
             p = self.preset(m, kind)
             out[kind] = {"key": p.get("key")}
+            if kind == "codex":
+                out[kind]["home"] = codex_home_of(p, {})
         return out
 
     def keys_view(self):
@@ -765,7 +851,7 @@ class Hub:
                 if p.get("auth"):
                     k["auth"] = p["auth"]
                 u = self.key_usage.get(p["name"])
-                if u:
+                if u and p.get("kind") != "gemini":
                     k["usage"] = u
                 if p["name"] in self.key_exhausted:
                     k["exhausted"] = self.key_exhausted[p["name"]]
@@ -1003,6 +1089,9 @@ class Hub:
                     continue
                 if not p.get("value"):
                     continue
+                if p.get("kind") == "gemini":
+                    # agy handles auth natively; skip funcloud usage lookup for gemini keys
+                    continue
                 u = KB.merge_usage(self.key_usage.get(name), await self.fetch_key_usage(p["value"]))
                 self.key_usage[name] = u
                 self.key_rates.observe(name, u)
@@ -1029,6 +1118,14 @@ class Hub:
         # HTTPS_PROXY and GEMINI_CLI_TRUST_WORKSPACE are constants included
         # in every restart so agy always has the proxy and workspace trust.
         if kind == "gemini" and p.get("kind") == "gemini":
+            # OAuth mode: agy reads token from system keyring, no env var needed
+            if p.get("auth") == "oauth":
+                env = {"GEMINI_CLI_TRUST_WORKSPACE": "true"}
+                if p.get("proxy"):
+                    env["HTTPS_PROXY"] = p["proxy"]
+                    env["HTTP_PROXY"]  = p["proxy"]
+                return env
+            # API key mode: pass key via GEMINI_API_KEY
             env = {"GEMINI_API_KEY": p.get("value"),
                    "GEMINI_CLI_TRUST_WORKSPACE": "true"}
             if p.get("proxy"):
@@ -1097,6 +1194,14 @@ class Hub:
             for p in list(self.phones):
                 if key in p.subs:
                     p.send(out)
+        elif t == "skills_req":
+            try:
+                m.write({"op": "skills_reply", "id": msg.get("id"),
+                         "data": self.skills_for_agent(m, msg.get("sid"), msg.get("action"), msg.get("args") or {})})
+            except ValueError as e:
+                m.write({"op": "skills_reply", "id": msg.get("id"), "error": str(e)})
+            except ConnectionError:
+                pass
         elif t == "event":
             await self.on_event(m, msg["sid"], msg["ev"])
         elif t in ("replay", "error", "restarted", "ok", "history", "fs"):
@@ -1248,7 +1353,7 @@ class Hub:
         if op in ("skill_add", "skill_update", "skill_remove", "skill_get", "skill_inject"):
             try:
                 await self.skills_op(p, op, msg)
-            except ValueError as e:
+            except (ValueError, ConnectionError) as e:
                 p.send({"t": "error", "op": op, "msg": str(e)})
             return
         if op in ("ext_add", "ext_update", "ext_remove"):
@@ -1284,6 +1389,8 @@ class Hub:
                     self._unsub(m, sid)
             elif op in ("in", "text", "resize", "kill", "forget", "ack", "rename"):
                 fwd = {k: v for k, v in msg.items() if k in ("op", "sid", "d", "text", "cols", "rows", "name")}
+                if op == "text":
+                    fwd["text"] = self.expand_skill_commands(m, sid, fwd.get("text"))
                 self.forward(p, m, fwd)
             elif op == "auto_continue":
                 self.forward(p, m, {"op": "auto_continue", "sid": sid, "on": bool(msg.get("on"))})
@@ -1617,7 +1724,8 @@ class Hub:
         kind = msg.get("kind") if msg.get("kind") in ("claude", "gemini", "codex", "shell") else "claude"
         run_kind = kind  # gemini is now a native kind, no proxy needed
         preset = self.preset(m, run_kind)
-        base = list(preset.get("argv") or ([] if run_kind == "shell" else [run_kind]))
+        base = list(preset.get("argv") or ([] if run_kind == "shell" else
+                                          (["agy"] if run_kind == "gemini" else [run_kind])))
         # For gemini CLI sessions, strip --model so gemini CLI uses its default or auto-select
         create_msg = dict(msg)
         if kind == "gemini":
@@ -1631,13 +1739,20 @@ class Hub:
             # the project first (layout, git, vault page): the session gets the vault tools when it spawns
             wf = await self.workflow_setup(m, msg.get("cwd") or m.cfg.get("default_cwd") or "", bool(msg.get("publish")))
         key = msg.get("key") or preset.get("key")
+        if kind == "gemini" and key:
+            profile = C.profile(self.cfg, key) or {}
+            if profile.get("kind") != "gemini":
+                raise ValueError(tr("Gemini 会话需要 Gemini Key"))
         if run_kind != "shell" and not msg.get("key") and KB.mode_of(self.cfg) == "least_used":
             key = self.best_key() or key       # "默认" = let the balancer choose
         env = self.env_for(run_kind, key) if key else None
-        r = await m.call({"op": "create", "kind": run_kind, "cwd": msg.get("cwd") or m.cfg.get("default_cwd"),
-                          "name": msg.get("name") or None, "args": argv or None, "env": env,
-                          "key": key if env else None, "cols": msg.get("cols") or 80, "rows": msg.get("rows") or 30,
-                          "resume_id": resume_id or None, "init_cmds": init_cmds(run_kind, msg)})
+        req = {"op": "create", "kind": run_kind, "cwd": msg.get("cwd") or m.cfg.get("default_cwd"),
+               "name": msg.get("name") or None, "args": argv or None, "env": env,
+               "key": key if env else None, "cols": msg.get("cols") or 80, "rows": msg.get("rows") or 30,
+               "resume_id": resume_id or None, "init_cmds": init_cmds(run_kind, msg)}
+        if run_kind == "codex":
+            req["codex_home"] = codex_home_of(preset, msg)
+        r = await m.call(req)
         if r.get("t") == "created":
             out = {"t": "created", "m": m.id, "s": r["s"]}
             if r.get("existing"):
@@ -1684,16 +1799,22 @@ class Hub:
         env, key = None, None
         nk = msg.get("new_key")
         if isinstance(nk, dict) and str(nk.get("value") or "").strip():
+            if kind == "gemini" and not isinstance(nk.get("value"), str):
+                raise ValueError(tr("无效的 Key"))
             value = str(nk["value"]).strip()
             name = str(nk.get("save_as") or "").strip()
             if name:
                 profs = [x for x in self.cfg["keys"].get("profiles") or [] if x.get("name") != name]
-                profs.append({"name": name, "value": value})
+                profs.append({"name": name, "value": value, **({"kind": "gemini"} if kind == "gemini" else {})})
                 self.cfg["keys"]["profiles"] = profs
                 C.save(self.cfg)
                 self.state_dirty.set()
+                env = self.env_for(kind, name)
+            else:
+                env = C.key_env(self.cfg, kind, value)
+            if kind == "gemini" and not env:
+                raise ValueError(tr("Gemini 会话需要 Gemini Key"))
             key = name or "自定义"                # (a name, not a message: the same in every language)
-            env = C.key_env(self.cfg, kind, value)
         elif msg.get("key"):
             key = msg["key"]
             # gemini ↔ non-gemini keys cannot back one session: different protocol path
@@ -1704,8 +1825,11 @@ class Hub:
             env = self.env_for(kind, key)
         # after a failure (usually the key): restart, a live swap would only take effect after the next message
         cold = env is not None and s.get("status") == "error"
-        r = await m.call({"op": "restart", "sid": sid, "env": env, "key": key,
-                          "resume": bool(msg.get("resume", True)), "cold": cold}, timeout=30)
+        req = {"op": "restart", "sid": sid, "env": env, "key": key,
+               "resume": bool(msg.get("resume", True)), "cold": cold}
+        if kind == "codex" and msg.get("codex_home") in ("official", "glimpse"):
+            req["codex_home"] = msg["codex_home"]     # move the session to the other platform's CODEX_HOME
+        r = await m.call(req, timeout=30)
         if r.get("t") == "restarted":
             if env is not None:
                 self.note_swap(m, sid, s.get("key"), bool(r.get("hot")))

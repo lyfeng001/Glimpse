@@ -14,7 +14,6 @@ A todo item:
     "note":       ""
   }
 """
-import os
 import re
 import secrets
 import time
@@ -40,6 +39,10 @@ def check(item):
     if tid and not ID_RE.match(str(tid)):
         raise ValueError("invalid id")
     done = bool(item.get("done"))
+    done_at = None
+    if done:
+        # an edit keeps the original finish time; only a todo marked done right now gets "now"
+        done_at = float(item["done_at"]) if isinstance(item.get("done_at"), (int, float)) else time.time()
     return {
         "id":         str(tid) if tid else new_id(),
         "title":      title,
@@ -47,6 +50,6 @@ def check(item):
         "hidden":     bool(item.get("hidden")),
         "session":    str(item["session"]) if isinstance(item.get("session"), str) else None,
         "created_at": float(item["created_at"]) if isinstance(item.get("created_at"), (int, float)) else time.time(),
-        "done_at":    float(item["done_at"]) if done and isinstance(item.get("done_at"), (int, float)) else (time.time() if done else None),
+        "done_at":    done_at,
         "note":       str(item.get("note") or "")[:1000],
     }

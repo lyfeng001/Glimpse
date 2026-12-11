@@ -32,7 +32,7 @@ import sys
 import termios
 import time
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 
 
 def code_id(src):

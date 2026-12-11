@@ -1,6 +1,6 @@
 'use strict';
 // Glimpse phone app (v4). State lives on the hub; this page renders it and forwards input.
-const APP_VERSION = '0.5.0';
+const APP_VERSION = '0.5.1';
 // ---- manual light / dark theme (Settings → 外观). Runs first so the forced theme is in place before anything renders.
 // glimpse.theme = auto | light | dark | solarized  ->  <html data-theme="light|dark"> (auto: no attribute, CSS follows
 // prefers-color-scheme). solarized = dark + data-palette="solarized" (Warp's Solarized Dark), so every dark rule still applies.

@@ -78,7 +78,7 @@ def precompress_vendor(root=None):
                 os.replace(tmp, gz)
             except OSError as e:
                 log.warning("cannot precompress %s: %s", fn, e)
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 log = logging.getLogger("glimpse.hub")
 PHONE_QUEUE_MAX = 4000       # messages; a phone that falls this far behind is disconnected
 VISIBLE_FRESH = 15           # s; a "visible" phone that has been silent longer is treated as gone (push again)
